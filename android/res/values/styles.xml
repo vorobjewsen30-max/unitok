@@ -1,0 +1,12 @@
+<resources>
+    <color name="coral">#FF5B39</color>
+    <style name="Unitok" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0C0C0E</item>
+        <item name="android:statusBarColor">#0C0C0E</item>
+        <item name="android:navigationBarColor">#0C0C0E</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:colorAccent">@color/coral</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>
