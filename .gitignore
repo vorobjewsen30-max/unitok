@@ -8,6 +8,9 @@ jobs/
 *.apk
 *.keystore
 *.jks
+*.p12
+*.pfx
+*-signing-password.txt
 *.pem
 build/
 android/local.properties
