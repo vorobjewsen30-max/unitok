@@ -133,10 +133,51 @@ def caddyfile(p):
     host = p["host"]
     profile = "profile shortlived" if host[-1].isdigit() else ""
     disable = "disable_http_challenge" if p["method"] == "alpn" else "disable_tlsalpn_challenge"
-    return """{
+    local = ""
+    site = p["origin"]
+    options = "default_sni " + host
+    if p["method"] == "sni":
+        # The public origin is :443. Only HAProxy reaches the private TLS socket.
+        site = "https://%s:%d {\n    bind 127.0.0.1" % (host, p["edge"])
+        options = """servers 127.0.0.1:%d {
+        listener_wrappers {
+            proxy_protocol {
+                allow 127.0.0.1/32
+                fallback_policy reject
+                timeout 5s
+            }
+            tls
+        }
+        protocols h1 h2
+        strict_sni_host on
+        timeouts {
+            read_header 12s
+            read_body 300s
+            idle 90s
+        }
+        max_header_size 32KB
+    }""" % p["edge"]
+    else:
+        site += " {"
+    if p["method"] in ("sni", "domain-port"):
+        challenge = int(p["challenge"])
+        disable += "\n            alt_http_port %d" % challenge
+        # Caddy handles HTTP-01 before the fallback handler. Keep this socket
+        # on loopback permanently, including between certificate renewals.
+        local = (
+            """
+http://:%d {
+    bind 127.0.0.1
+    respond "Unitok ACME" 404
+}
+"""
+            % challenge
+        )
+    return (
+        """{
     admin off
     auto_https disable_redirects
-    default_sni %s
+    %s
     servers {
         protocols h1 h2
         timeouts {
@@ -147,7 +188,7 @@ def caddyfile(p):
         max_header_size 32KB
     }
 }
-%s {
+%s
     tls {
         issuer acme {
             %s
@@ -161,7 +202,10 @@ def caddyfile(p):
         header_up X-Forwarded-For {remote_host}
     }
 }
-""" % (host, p["origin"], disable, profile, p["inner"])
+"""
+        % (options, site, disable, profile, p["inner"])
+        + local
+    )
 
 
 def write(path, body, uid=0):
@@ -359,6 +403,59 @@ def common(name, mem):
     ]
 
 
+def start_api(p, image):
+    run(
+        *common("unitok-api", "768m"),
+        "--network",
+        "host",
+        "--env-file",
+        str(BASE / "settings.env"),
+        "--env-file",
+        str(BASE / "runtime.env"),
+        "--tmpfs",
+        "/tmp:rw,noexec,size=275m,mode=1777",
+        "-v",
+        str(BASE / "jobs") + ":/jobs",
+        "-v",
+        str(BASE / "state") + ":/state",
+        image,
+        "python",
+        "-m",
+        "uvicorn",
+        "server.main:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(p["inner"]),
+        "--proxy-headers",
+        "--forwarded-allow-ips",
+        "127.0.0.1",
+        "--no-access-log",
+        "--limit-concurrency",
+        "90",
+        "--timeout-keep-alive",
+        "10",
+    )
+
+
+def https_args():
+    return [
+        "--network",
+        "host",
+        "--user",
+        "0:0",
+        "--cap-add",
+        "NET_BIND_SERVICE",
+        "--tmpfs",
+        "/config:rw,mode=1777,size=8m",
+        "-v",
+        str(BASE / "Caddyfile") + ":/etc/caddy/Caddyfile:ro",
+        "-v",
+        str(BASE / "certificates") + ":/data",
+        CADDY,
+    ]
+
+
 def deploy(p):
     stage("CHECK_STORAGE")
     if shutil.disk_usage(BASE).free < 1600 * 1024 * 1024:
@@ -390,21 +487,7 @@ def deploy(p):
         if (BASE / f).exists()
     }
     configure(p)
-    caddy_args = [
-        "--network",
-        "host",
-        "--user",
-        "0:0",
-        "--cap-add",
-        "NET_BIND_SERVICE",
-        "--tmpfs",
-        "/config:rw,mode=1777,size=8m",
-        "-v",
-        str(BASE / "Caddyfile") + ":/etc/caddy/Caddyfile:ro",
-        "-v",
-        str(BASE / "certificates") + ":/data",
-        CADDY,
-    ]
+    caddy_args = https_args()
     started = []
     old = []
     try:
@@ -432,7 +515,8 @@ def deploy(p):
         if not free(p["inner"]) or (
             standalone
             and (
-                not free(p["public"])
+                not free(p.get("edge", p["public"]))
+                or ("challenge" in p and not free(p["challenge"]))
                 or (p["method"] == "http" and not free(80))
                 or (p["method"] == "alpn" and not free(443))
             )
@@ -460,38 +544,7 @@ def deploy(p):
         )
         started.append("unitok-worker")
         stage("START_API")
-        run(
-            *common("unitok-api", "768m"),
-            "--network",
-            "host",
-            "--env-file",
-            str(BASE / "settings.env"),
-            "--env-file",
-            str(BASE / "runtime.env"),
-            "--tmpfs",
-            "/tmp:rw,noexec,size=275m,mode=1777",
-            "-v",
-            jobmount,
-            "-v",
-            str(BASE / "state") + ":/state",
-            prefix + ":app",
-            "python",
-            "-m",
-            "uvicorn",
-            "server.main:app",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(p["inner"]),
-            "--proxy-headers",
-            "--forwarded-allow-ips",
-            "127.0.0.1",
-            "--no-access-log",
-            "--limit-concurrency",
-            "90",
-            "--timeout-keep-alive",
-            "10",
-        )
+        start_api(p, prefix + ":app")
         started.append("unitok-api")
         stage("LOCAL_HEALTH")
         for _ in range(50):
@@ -544,16 +597,15 @@ def status(p, wait):
     site = health(p, False)
     if not site:
         raise Stop("LOCAL_HEALTH_FAILED")
+    print("UNITOK_SITE=" + site, flush=True)
     if p["method"] == "waiting":
         raise Stop("NEED_PROXY_80_443_BUSY")
     if p["method"] == "proxy":
-        print("UNITOK_SITE=" + site)
         print("UNITOK_STATUS=VERIFY_EXTERNAL_PROXY")
         return
     stage("TLS_CHECK")
     for i in range(wait):
         if health(p, True) == site:
-            print("UNITOK_SITE=" + site)
             print("UNITOK_STATUS=READY")
             return
         if wait > 1:
@@ -570,10 +622,17 @@ def main():
         "--proxy", action="store_true", help="TLS is terminated by an existing reverse proxy"
     )
     ap.add_argument("--status", action="store_true")
+    ap.add_argument(
+        "--connect",
+        metavar="DOMAIN",
+        help="Connect an installed site through nginx and an existing HAProxy SNI frontend",
+    )
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     if not 0 <= a.port <= 65535:
         raise Stop("BAD_PORT")
+    if a.dry_run and a.connect:
+        raise Stop("DRY_RUN_NOT_SUPPORTED_FOR_CONNECT")
     if a.dry_run:
         p = plan(a.host or "unitok.example.org", a.port, a.proxy)
         print(json.dumps(p))
@@ -606,6 +665,23 @@ def main():
         if not previous:
             raise Stop("NOT_INSTALLED")
         return status(previous, 1)
+    if a.connect:
+        if a.host or a.proxy or a.dry_run or not previous:
+            raise Stop("NEED_INSTALLED_SITE")
+        host = valid(a.connect.lower())
+        if host[-1].isdigit() or (a.port and a.port < 1024):
+            raise Stop("BAD_DOMAIN_OR_PORT")
+        if previous["method"] in ("sni", "domain-port") and previous["host"] == host:
+            return status(previous, 5)
+        if previous["method"] != "waiting":
+            raise Stop("NOT_WAITING")
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("unitok_domain", SRC / "deploy" / "domain.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        connected = module.connect(sys.modules[__name__], previous, host, a.port)
+        return status(connected, 5)
     if previous and not (a.host or a.port or a.proxy) and previous["method"] != "waiting":
         p = previous
     else:
