@@ -171,7 +171,8 @@ public final class MainActivity extends Activity {
                     while((length=input.read(buf))!=-1){if(bytes.size()+length>4096)throw new java.io.IOException();bytes.write(buf,0,length);}
                     JSONObject obj=new JSONObject(bytes.toString("UTF-8"));
                     if(!SITE.equals(obj.optString("site"))||!BASE.equals(obj.optString("origin"))||
-                       !"unitok".equals(obj.optString("app")))throw new java.io.IOException();
+                       !"unitok".equals(obj.optString("app"))||!"ready".equals(obj.optString("status")))
+                        throw new java.io.IOException();
                 }
                 runOnUiThread(()->{if(generation==request && !isDestroyed())web.loadUrl(BASE+"/");});
             }catch(Exception e){
