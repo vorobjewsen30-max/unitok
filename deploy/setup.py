@@ -219,20 +219,68 @@ location / {
     )
 
 
-def docker():
+def apt_available(name):
+    """Some releases bundle the client in docker.io, others split it out."""
+    data = run("apt-cache", "show", "--no-all-versions", name, read=True, optional=True)
+    return "Package: " + name in data.splitlines()
+
+
+def install_docker():
+    if not (shutil.which("apt-get") and shutil.which("apt-cache")):
+        raise Stop("NEED_DOCKER_CLI")
+    stage("UPDATE_DOCKER_PACKAGES")
+    run("apt-get", "-qq", "update")
+    split = apt_available("docker-cli")
+    daemon = bool(shutil.which("dockerd") or Path("/usr/sbin/dockerd").is_file())
+    packages = []
+    if not daemon or not split:
+        packages.append("docker.io")
+    if split:
+        packages.append("docker-cli")
+    if apt_available("docker-buildx"):
+        packages.append("docker-buildx")
+    packages.append("ca-certificates")
+    stage("INSTALL_DOCKER_CLI" if daemon and split else "INSTALL_DOCKER")
+    run("apt-get", "-qy", "--no-remove", "--no-install-recommends", "install", *packages)
     if not shutil.which("docker"):
-        if not shutil.which("apt-get"):
-            raise Stop("NEED_DOCKER")
-        stage("INSTALL_DOCKER")
-        run("apt-get", "-qq", "update")
-        run("apt-get", "-qy", "install", "--no-install-recommends", "docker.io", "ca-certificates")
+        raise Stop("DOCKER_CLI_MISSING")
+    if not daemon:
+        stage("ENABLE_DOCKER_SERVICE")
         run("systemctl", "enable", "--now", "docker.service")
-    stage("CHECK_DOCKER")
-    if os.environ.get("DOCKER_HOST") or not json.loads(
-        run("docker", "context", "inspect", read=True)
-    )[0]["Endpoints"]["docker"]["Host"].startswith("unix://"):
+
+
+def docker():
+    if os.environ.get("DOCKER_HOST") and not os.environ["DOCKER_HOST"].startswith("unix://"):
         raise Stop("LOCAL_DOCKER_REQUIRED")
-    run("docker", "info", "--format", "{{.ServerVersion}}")
+    if not shutil.which("docker"):
+        install_docker()
+    stage("CHECK_DOCKER_CLI")
+    run("docker", "--version")
+    stage("CHECK_DOCKER_CONTEXT")
+    try:
+        address = json.loads(run("docker", "context", "inspect", read=True))[0]["Endpoints"][
+            "docker"
+        ]["Host"]
+    except (ValueError, KeyError, TypeError, IndexError):
+        raise Stop("DOCKER_CONTEXT_INVALID")
+    if not isinstance(address, str) or not address.startswith("unix://"):
+        raise Stop("LOCAL_DOCKER_REQUIRED")
+    stage("CHECK_DOCKER_ENGINE")
+    probe = ("docker", "info", "--format", "{{.ServerVersion}}")
+    if run(*probe, optional=True) == 0:
+        return
+    if address not in ("unix:///var/run/docker.sock", "unix:///run/docker.sock"):
+        raise Stop("DOCKER_SOCKET_UNAVAILABLE")
+    if not shutil.which("systemctl"):
+        raise Stop("DOCKER_ENGINE_UNAVAILABLE")
+    if run("systemctl", "is-active", "--quiet", "docker.service", optional=True):
+        stage("START_DOCKER_SERVICE")
+        run("systemctl", "start", "docker.service")
+    for _ in range(8):
+        time.sleep(1)
+        if run(*probe, optional=True) == 0:
+            return
+    raise Stop("DOCKER_ENGINE_UNAVAILABLE")
 
 
 def existing(name):
@@ -320,12 +368,13 @@ def deploy(p):
         existing(name)
         if existing(name + "-prior"):
             raise Stop("UNFINISHED_UPDATE")
-    stage("PREPARE_IMAGES")
     prefix = "unitok-local"
     for name in ("media", "app"):
+        stage("BUILD_" + name.upper() + "_IMAGE")
         run("docker", "build", "--target", name, "-t", prefix + ":" + name, ".")
     standalone = p["method"] not in ("waiting", "proxy")
     if standalone:
+        stage("PULL_HTTPS_IMAGE")
         if run("docker", "image", "inspect", CADDY, optional=True):
             run("docker", "pull", CADDY)
     for folder, uid in [("jobs", 10010), ("state", 10010), ("certificates", 0)]:
@@ -360,6 +409,7 @@ def deploy(p):
     old = []
     try:
         if standalone:
+            stage("VALIDATE_HTTPS_CONFIG")
             run(
                 "docker",
                 "run",
@@ -395,12 +445,13 @@ def deploy(p):
             ):
                 src.backup(dst)
         jobmount = str(BASE / "jobs") + ":/jobs"
+        stage("START_WORKER")
         run(
             *common("unitok-worker", "1024m"),
             "--network",
             "none",
             "--cpus",
-            "1.4",
+            "1.0" if (os.cpu_count() or 1) == 1 else "1.4",
             "--tmpfs",
             "/tmp:rw,noexec,size=96m",
             "-v",
@@ -408,6 +459,7 @@ def deploy(p):
             prefix + ":media",
         )
         started.append("unitok-worker")
+        stage("START_API")
         run(
             *common("unitok-api", "768m"),
             "--network",
@@ -449,6 +501,7 @@ def deploy(p):
         else:
             raise Stop("LOCAL_HEALTH_FAILED")
         if standalone:
+            stage("START_HTTPS")
             run(
                 *common("unitok-https", "192m"),
                 *caddy_args,

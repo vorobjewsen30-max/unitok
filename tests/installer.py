@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,95 @@ from deploy import setup as tool
 
 
 class Installer(unittest.TestCase):
+    def simulate_client(
+        self, split=True, installed_engine=True, installed_client=False, install_ok=True
+    ):
+        calls = []
+        present = {"apt-get", "apt-cache", "systemctl"}
+        if installed_engine:
+            present.add("dockerd")
+        if installed_client:
+            present.add("docker")
+
+        def locate(name):
+            return "/usr/bin/" + name if name in present else None
+
+        def simulate(*args, **kwargs):
+            calls.append(args)
+            if args[0] == "apt-cache":
+                return ("Package: " + args[-1] + "\n") if split else ""
+            if "install" in args and install_ok:
+                if ("docker-cli" if split else "docker.io") in args:
+                    present.add("docker")
+            if args[0] == "docker":
+                self.assertIn("docker", present)
+            if args[1:3] == ("context", "inspect"):
+                return '[{"Endpoints":{"docker":{"Host":"unix:///var/run/docker.sock"}}}]'
+            return 0
+
+        with (
+            patch.dict(os.environ, {"DOCKER_HOST": ""}),
+            patch.object(tool.shutil, "which", locate),
+            patch.object(tool, "run", simulate),
+            patch.object(Path, "is_file", return_value=installed_engine),
+        ):
+            tool.docker()
+        return calls
+
+    def test_debian13_retry_installs_missing_client_without_restarting_daemon(self):
+        calls = self.simulate_client()
+        install = next(a for a in calls if "install" in a)
+        self.assertIn("docker-cli", install)
+        self.assertIn("docker-buildx", install)
+        self.assertIn("--no-remove", install)
+        self.assertNotIn("docker.io", install)
+        self.assertFalse(any(c[0] == "systemctl" for c in calls))
+        self.assertEqual(calls[-1][:2], ("docker", "info"))
+
+    def test_debian13_new_and_older_bundled_packages(self):
+        for split in (True, False):
+            calls = self.simulate_client(split=split, installed_engine=False)
+            install = next(a for a in calls if "install" in a)
+            self.assertIn("docker.io", install)
+            self.assertEqual("docker-cli" in install, split)
+            self.assertIn(("systemctl", "enable", "--now", "docker.service"), calls)
+
+    def test_existing_docker_not_modified(self):
+        calls = self.simulate_client(installed_client=True)
+        self.assertTrue(all(c[0] == "docker" for c in calls))
+
+    def test_missing_client_has_specific_status(self):
+        with self.assertRaisesRegex(tool.Stop, "^DOCKER_CLI_MISSING$"):
+            self.simulate_client(install_ok=False)
+
+    def test_remote_context_never_used(self):
+        with (
+            patch.dict(os.environ, {"DOCKER_HOST": "tcp://example.org:2376"}),
+            patch.object(tool, "run") as run,
+        ):
+            with self.assertRaisesRegex(tool.Stop, "LOCAL_DOCKER_REQUIRED"):
+                tool.docker()
+            run.assert_not_called()
+
+    def test_start_stopped_service_and_retry(self):
+        responses = [
+            0,
+            '[{"Endpoints":{"docker":{"Host":"unix:///var/run/docker.sock"}}}]',
+            1,
+            3,
+            0,
+            0,
+        ]
+        with (
+            patch.dict(os.environ, {"DOCKER_HOST": ""}),
+            patch.object(tool.shutil, "which", return_value="/usr/bin/docker"),
+            patch.object(tool, "run", side_effect=responses) as run,
+            patch("time.sleep"),
+        ):
+            tool.docker()
+            run.assert_any_call("systemctl", "start", "docker.service")
+            self.assertEqual(run.call_args.args[:2], ("docker", "info"))
+
     def test_select(self):
         for busy, method, port in [
             (set(), "http", 6767),
