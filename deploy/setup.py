@@ -1,0 +1,575 @@
+"""Unitok single-node deployment. Public stdout, private root-only diagnostic log."""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+BASE = Path("/var/lib/unitok")
+SRC = Path(__file__).resolve().parents[1]
+CADDY = (
+    "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
+)
+TAG = "app.unitok.deployment"
+LOG = None
+step = "PREFLIGHT"
+
+
+def stage(s):
+    global step
+    step = s
+    print("UNITOK_STEP=" + s, flush=True)
+
+
+class Stop(Exception):
+    pass
+
+
+def run(*a, read=False, optional=False):
+    p = subprocess.run(
+        [str(s) for s in a],
+        stdout=subprocess.PIPE if read else LOG,
+        stderr=LOG,
+        env={**os.environ, "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "l"},
+        cwd=SRC,
+        text=True,
+    )
+    if p.returncode and not optional:
+        raise Stop(step)
+    return (p.stdout or "").strip() if read else p.returncode
+
+
+def free(port):
+    for family, addr in [(socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")]:
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind((addr, port))
+                s.listen(1)
+        except OSError as e:
+            if family == socket.AF_INET6 and e.errno in (97, 99):
+                continue
+            return False
+    return True
+
+
+def choose_port(avoid=()):
+    for p in (18443, 19443, 20443, 21443, 22443, 23443, 24443, 25443, *range(26000, 26800)):
+        if p not in avoid and free(p):
+            return p
+    raise Stop("NO_FREE_PORT")
+
+
+def valid(host):
+    try:
+        addr = ipaddress.ip_address(host)
+        if addr.version != 4 or not addr.is_global or addr.is_multicast:
+            raise Stop("NEED_PUBLIC_IPV4")
+    except ValueError:
+        if len(host) > 250 or not re.fullmatch(
+            r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host
+        ):
+            raise Stop("BAD_HOST")
+    return host
+
+
+def detect_ip():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("1.1.1.1", 443))
+            addr = s.getsockname()[0]
+        if ipaddress.IPv4Address(addr).is_global:
+            return addr
+    except OSError:
+        pass
+    try:
+        with urllib.request.urlopen("https://api.ipify.org", timeout=8) as r:
+            return valid(str(ipaddress.IPv4Address(r.read(64).decode().strip())))
+    except Exception:
+        raise Stop("NEED_PUBLIC_IPV4")
+
+
+def plan(host, port=0, proxy=False, inner=0):
+    host = valid(host)
+    p80, p443 = free(80), free(443)
+    if proxy:
+        public = port or 443
+        method = "proxy"
+    else:
+        if port and (port < 1024 and port != 443 or port > 65535):
+            raise Stop("BAD_PORT")
+        public = port or (6767 if free(6767) else choose_port([inner]))
+        if not free(public):
+            raise Stop("PORT_IN_USE")
+        if p80:
+            method = "http"
+        elif p443:
+            method = "alpn"
+        else:
+            method = "waiting"
+    origin = "https://" + host + (":" + str(public) if public != 443 else "")
+    return dict(
+        host=host, origin=origin, public=public, method=method, inner=inner or choose_port([public])
+    )
+
+
+def caddyfile(p):
+    host = p["host"]
+    profile = "profile shortlived" if host[-1].isdigit() else ""
+    disable = "disable_http_challenge" if p["method"] == "alpn" else "disable_tlsalpn_challenge"
+    return """{
+    admin off
+    auto_https disable_redirects
+    default_sni %s
+    servers {
+        protocols h1 h2
+        timeouts {
+            read_header 12s
+            read_body 300s
+            idle 90s
+        }
+        max_header_size 32KB
+    }
+}
+%s {
+    tls {
+        issuer acme {
+            %s
+            %s
+        }
+    }
+    request_body {
+        max_size 85MB
+    }
+    reverse_proxy 127.0.0.1:%s {
+        header_up X-Forwarded-For {remote_host}
+    }
+}
+""" % (host, p["origin"], disable, profile, p["inner"])
+
+
+def write(path, body, uid=0):
+    tmp = path.with_suffix(".writing")
+    tmp.write_text(body)
+    os.chmod(tmp, 0o600)
+    os.chown(tmp, uid, uid)
+    os.replace(tmp, path)
+
+
+def configure(p):
+    if not (BASE / "owner.secret").exists():
+        if (BASE / "state" / "unitok.sqlite").exists():
+            raise Stop("OWNER_SECRET_MISSING")
+        write(BASE / "owner.secret", secrets.token_urlsafe(36))
+    code = (BASE / "owner.secret").read_text().strip()
+    if not re.fullmatch("[a-zA-Z0-9_-]{48}", code):
+        raise Stop("INVALID_SECRET_FILE")
+    env = BASE / "settings.env"
+    if not env.exists():
+        write(
+            env,
+            "UNITOK_SAMPLES=1\nUNITOK_BUDGET_MB=10240\nUNITOK_SMS_DAY=30\nTWILIO_ACCOUNT_SID=\nTWILIO_AUTH_TOKEN=\nTWILIO_VERIFY_SERVICE_SID=\n",
+        )
+    write(
+        BASE / "runtime.env",
+        "UNITOK_ORIGIN="
+        + p["origin"]
+        + "\nUNITOK_INVITE_HASH="
+        + hashlib.sha256(code.encode()).hexdigest()
+        + "\n",
+    )
+    write(BASE / "owner-link.txt", p["origin"] + "/#invite=" + code + "\n")
+    write(BASE / "Caddyfile", caddyfile(p))
+    write(BASE / "plan.json", json.dumps(p))
+    write(
+        BASE / "proxy-example.txt",
+        """# Optional existing HTTPS reverse proxy. Adapt to your domain.
+%s {
+    reverse_proxy 127.0.0.1:%d {
+        header_up X-Forwarded-For {remote_host}
+    }
+}
+# Nginx, inside the HTTPS server{} block
+location / {
+    client_max_body_size 85m;
+    proxy_pass http://127.0.0.1:%d;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_read_timeout 320s;
+}
+"""
+        % (p["origin"], p["inner"], p["inner"]),
+    )
+
+
+def docker():
+    if not shutil.which("docker"):
+        if not shutil.which("apt-get"):
+            raise Stop("NEED_DOCKER")
+        stage("INSTALL_DOCKER")
+        run("apt-get", "-qq", "update")
+        run("apt-get", "-qy", "install", "--no-install-recommends", "docker.io", "ca-certificates")
+        run("systemctl", "enable", "--now", "docker.service")
+    stage("CHECK_DOCKER")
+    if os.environ.get("DOCKER_HOST") or not json.loads(
+        run("docker", "context", "inspect", read=True)
+    )[0]["Endpoints"]["docker"]["Host"].startswith("unix://"):
+        raise Stop("LOCAL_DOCKER_REQUIRED")
+    run("docker", "info", "--format", "{{.ServerVersion}}")
+
+
+def existing(name):
+    label = run(
+        "docker",
+        "inspect",
+        "--type",
+        "container",
+        "--format",
+        '{{index .Config.Labels "' + TAG + '"}}',
+        name,
+        read=True,
+        optional=True,
+    )
+    if label and label != "v1":
+        raise Stop("NAME_CONFLICT")
+    return bool(label)
+
+
+def health(p, secure):
+    host = p["host"]
+    if secure:
+        con = http.client.HTTPSConnection(
+            host, p["public"], timeout=5, context=ssl.create_default_context()
+        )
+        # Test local TLS with the real hostname and trust chain, even if the VDS lacks hairpin NAT.
+        con._create_connection = lambda addr, *args, **kw: socket.create_connection(
+            ("127.0.0.1", p["public"]), timeout=4
+        )
+    else:
+        con = http.client.HTTPConnection("127.0.0.1", p["inner"], timeout=4)
+    try:
+        con.request("GET", "/health", headers={"Host": p["origin"][8:]})
+        r = con.getresponse()
+        obj = json.loads(r.read(2048))
+        if (
+            r.status == 200
+            and obj.get("app") == "unitok"
+            and obj.get("status") == "ready"
+            and obj.get("origin") == p["origin"]
+            and re.fullmatch("[0-9a-f]{32}", obj["site"])
+        ):
+            return obj["site"]
+    except Exception:
+        pass
+    finally:
+        con.close()
+    return None
+
+
+def common(name, mem):
+    return [
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--restart",
+        "unless-stopped",
+        "--label",
+        TAG + "=v1",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--read-only",
+        "--pids-limit",
+        "112",
+        "--memory",
+        mem,
+        "--log-opt",
+        "max-size=8m",
+        "--log-opt",
+        "max-file=2",
+        "--init",
+    ]
+
+
+def deploy(p):
+    stage("CHECK_STORAGE")
+    if shutil.disk_usage(BASE).free < 1600 * 1024 * 1024:
+        raise Stop("DISK_LT_1600MB")
+    docker()
+    for name in ("unitok-api", "unitok-worker", "unitok-https"):
+        existing(name)
+        if existing(name + "-prior"):
+            raise Stop("UNFINISHED_UPDATE")
+    stage("PREPARE_IMAGES")
+    prefix = "unitok-local"
+    for name in ("media", "app"):
+        run("docker", "build", "--target", name, "-t", prefix + ":" + name, ".")
+    standalone = p["method"] not in ("waiting", "proxy")
+    if standalone:
+        if run("docker", "image", "inspect", CADDY, optional=True):
+            run("docker", "pull", CADDY)
+    for folder, uid in [("jobs", 10010), ("state", 10010), ("certificates", 0)]:
+        path = BASE / folder
+        path.mkdir(mode=0o700, exist_ok=True)
+        if path.is_symlink():
+            raise Stop("UNSAFE_PATH")
+        os.chown(path, uid, uid)
+    stage("PREPARE_CONFIG")
+    backup = {
+        f: (BASE / f).read_bytes()
+        for f in ("Caddyfile", "plan.json", "runtime.env", "owner-link.txt", "proxy-example.txt")
+        if (BASE / f).exists()
+    }
+    configure(p)
+    caddy_args = [
+        "--network",
+        "host",
+        "--user",
+        "0:0",
+        "--cap-add",
+        "NET_BIND_SERVICE",
+        "--tmpfs",
+        "/config:rw,mode=1777,size=8m",
+        "-v",
+        str(BASE / "Caddyfile") + ":/etc/caddy/Caddyfile:ro",
+        "-v",
+        str(BASE / "certificates") + ":/data",
+        CADDY,
+    ]
+    started = []
+    old = []
+    try:
+        if standalone:
+            run(
+                "docker",
+                "run",
+                "--rm",
+                "--entrypoint",
+                "caddy",
+                *caddy_args,
+                "validate",
+                "--config",
+                "/etc/caddy/Caddyfile",
+                "--adapter",
+                "caddyfile",
+            )
+        stage("START_SERVICES")
+        for name in ("unitok-https", "unitok-api", "unitok-worker"):
+            if existing(name):
+                run("docker", "stop", "-t", "25", name)
+                run("docker", "rename", name, name + "-prior")
+                old.append(name)
+        if not free(p["inner"]) or (
+            standalone
+            and (
+                not free(p["public"])
+                or (p["method"] == "http" and not free(80))
+                or (p["method"] == "alpn" and not free(443))
+            )
+        ):
+            raise Stop("PORT_CONFLICT")
+        if (BASE / "state" / "unitok.sqlite").is_file():
+            with (
+                contextlib.closing(sqlite3.connect(str(BASE / "state" / "unitok.sqlite"))) as src,
+                contextlib.closing(sqlite3.connect(str(BASE / "previous.sqlite"))) as dst,
+            ):
+                src.backup(dst)
+        jobmount = str(BASE / "jobs") + ":/jobs"
+        run(
+            *common("unitok-worker", "1024m"),
+            "--network",
+            "none",
+            "--cpus",
+            "1.4",
+            "--tmpfs",
+            "/tmp:rw,noexec,size=96m",
+            "-v",
+            jobmount,
+            prefix + ":media",
+        )
+        started.append("unitok-worker")
+        run(
+            *common("unitok-api", "768m"),
+            "--network",
+            "host",
+            "--env-file",
+            str(BASE / "settings.env"),
+            "--env-file",
+            str(BASE / "runtime.env"),
+            "--tmpfs",
+            "/tmp:rw,noexec,size=275m,mode=1777",
+            "-v",
+            jobmount,
+            "-v",
+            str(BASE / "state") + ":/state",
+            prefix + ":app",
+            "python",
+            "-m",
+            "uvicorn",
+            "server.main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(p["inner"]),
+            "--proxy-headers",
+            "--forwarded-allow-ips",
+            "127.0.0.1",
+            "--no-access-log",
+            "--limit-concurrency",
+            "90",
+            "--timeout-keep-alive",
+            "10",
+        )
+        started.append("unitok-api")
+        stage("LOCAL_HEALTH")
+        for _ in range(50):
+            if health(p, False):
+                break
+            time.sleep(1)
+        else:
+            raise Stop("LOCAL_HEALTH_FAILED")
+        if standalone:
+            run(
+                *common("unitok-https", "192m"),
+                *caddy_args,
+                "caddy",
+                "run",
+                "--config",
+                "/etc/caddy/Caddyfile",
+                "--adapter",
+                "caddyfile",
+            )
+            started.append("unitok-https")
+            time.sleep(2)
+            if (
+                run(
+                    "docker", "inspect", "--format", "{{.State.Running}}", "unitok-https", read=True
+                )
+                != "true"
+            ):
+                raise Stop("HTTPS_START")
+    except BaseException:
+        for name in reversed(started):
+            run("docker", "logs", "--tail", "18", name, optional=True)
+            run("docker", "rm", "-f", name, optional=True)
+        for f, body in backup.items():
+            write(BASE / f, body.decode())
+        for name in reversed(old):
+            run("docker", "rename", name + "-prior", name, optional=True)
+            run("docker", "start", name, optional=True)
+        raise
+    for name in old:
+        run("docker", "rm", name + "-prior", optional=True)
+    write(BASE / "status.py", Path(__file__).read_text())
+
+
+def status(p, wait):
+    print("UNITOK_URL=" + p["origin"])
+    print("UNITOK_PORT=" + str(p["public"]))
+    print("UNITOK_LOCAL_PORT=" + str(p["inner"]))
+    print("UNITOK_TLS=" + p["method"])
+    site = health(p, False)
+    if not site:
+        raise Stop("LOCAL_HEALTH_FAILED")
+    if p["method"] == "waiting":
+        raise Stop("NEED_PROXY_80_443_BUSY")
+    if p["method"] == "proxy":
+        print("UNITOK_SITE=" + site)
+        print("UNITOK_STATUS=VERIFY_EXTERNAL_PROXY")
+        return
+    stage("TLS_CHECK")
+    for i in range(wait):
+        if health(p, True) == site:
+            print("UNITOK_SITE=" + site)
+            print("UNITOK_STATUS=READY")
+            return
+        if wait > 1:
+            time.sleep(2)
+    raise Stop("TLS_PENDING")
+
+
+def main():
+    global LOG
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", help="DNS name or public IPv4")
+    ap.add_argument("--port", default=0, type=int)
+    ap.add_argument(
+        "--proxy", action="store_true", help="TLS is terminated by an existing reverse proxy"
+    )
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    if not 0 <= a.port <= 65535:
+        raise Stop("BAD_PORT")
+    if a.dry_run:
+        p = plan(a.host or "unitok.example.org", a.port, a.proxy)
+        print(json.dumps(p))
+        print(caddyfile(p))
+        return
+    if os.geteuid() != 0:
+        raise Stop("NEED_ROOT")
+    if sys.version_info < (3, 8):
+        raise Stop("NEED_PYTHON38")
+    if platform.machine() not in ("amd64", "x86_64", "aarch64", "arm64"):
+        raise Stop("CPU_UNSUPPORTED")
+    os.umask(0o077)
+    if (
+        BASE.is_symlink()
+        or BASE.exists()
+        and (BASE.stat().st_uid != 0 or BASE.stat().st_mode & 0o077)
+    ):
+        raise Stop("CHECK_PRIVATE_DIRECTORY")
+    BASE.mkdir(mode=0o700, exist_ok=True)
+    lock = (BASE / "lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Stop("ALREADY_RUNNING")
+    LOG = (BASE / "install.log").open("a")
+    previous = (
+        json.loads((BASE / "plan.json").read_text()) if (BASE / "plan.json").exists() else None
+    )
+    if a.status or Path(__file__).name == "status.py":
+        if not previous:
+            raise Stop("NOT_INSTALLED")
+        return status(previous, 1)
+    if previous and not (a.host or a.port or a.proxy) and previous["method"] != "waiting":
+        p = previous
+    else:
+        if a.proxy and not a.host:
+            raise Stop("NEED_PROXY_HOST")
+        p = plan(a.host or detect_ip(), a.port, a.proxy, previous["inner"] if previous else 0)
+    deploy(p)
+    status(p, 50)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        if LOG:
+            import traceback
+
+            traceback.print_exc(file=LOG)
+        print("UNITOK_STATUS=" + (str(exc) if isinstance(exc, Stop) else "ERROR_" + step))
+        sys.exit(1)

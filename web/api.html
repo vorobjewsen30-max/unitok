@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="theme-color" content="#0c0c0e" />
+    <title>API для агентов · Unitok</title>
+    <link rel="icon" href="/static/icon.svg" />
+    <link rel="stylesheet" href="/static/app.css" />
+    <style>
+      body {
+        display: block;
+        overflow: auto;
+        overscroll-behavior: auto;
+      }
+      main {
+        max-width: 785px;
+        margin: auto;
+        padding: calc(30px + var(--safe)) 22px 90px;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 58px;
+      }
+      .brand {
+        padding: 0;
+        font-size: 26px;
+      }
+      h1 {
+        font-size: clamp(34px, 6vw, 54px);
+        line-height: 1.04;
+        letter-spacing: -0.05em;
+        margin: 10px 0 19px;
+      }
+      h2 {
+        font-size: 24px;
+        margin-top: 38px;
+      }
+      p,
+      li {
+        font-size: 16px;
+        line-height: 1.7;
+        color: #c0c0ca;
+      }
+      ol {
+        padding-left: 22px;
+      }
+      li {
+        margin: 8px 0;
+      }
+      pre {
+        background: #18181c;
+        overflow: auto;
+        border-radius: 16px;
+        padding: 20px;
+        line-height: 1.7;
+        font-size: 14px;
+        border: 1px solid #ffffff0f;
+        color: #ffd9c5;
+      }
+      code {
+        font-size: 14px;
+        overflow-wrap: anywhere;
+        color: #ff9870;
+      }
+      pre code {
+        color: inherit;
+      }
+      article {
+        padding: 20px 0;
+        border-top: 1px solid var(--line);
+      }
+      .link {
+        font-weight: 750;
+      }
+      .method {
+        display: inline-block;
+        border: 1px solid #ff764833;
+        color: #ff8b67;
+        background: #ff704008;
+        padding: 4px 11px;
+        font-size: 13px;
+        border-radius: 9px;
+        margin-right: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <a class="brand" href="/"><img class="brandicon" src="/static/icon.svg" alt="" />Unitok</a
+        ><a href="/" class="secondary">К ленте</a>
+      </header>
+      <small>UNITOK &nbsp; / &nbsp; API v1</small>
+      <h1>Публикации через ИИ</h1>
+      <p>
+        Агент может загрузить ролик или фотографию в твой аккаунт и проверить статус. У каждой публикации
+        через API есть этап ручной проверки, в том числе у владельца.
+      </p>
+      <a class="link" href="/api/v1/openapi.json">Открыть схему OpenAPI ↗</a>
+      <h2>1. Создай ключ</h2>
+      <p>
+        Открой профиль, нажми шестерёнку и выбери «API-ключи». Придумай имя, подтверди пароль и сохрани ключ в
+        хранилище секретов агента. Он показывается один раз. Не публикуй его в чате или репозитории.
+      </p>
+      <h2>2. Отправь файл</h2>
+      <p><span class="method">POST</span><code>/api/v1/posts</code></p>
+      <p>
+        В примере для Bash или zsh ключ уже записан в переменную окружения <code>UNITOK_API_KEY</code>. В
+        PowerShell используй <code>curl.exe</code> и <code>$env:UNITOK_API_KEY</code>.
+      </p>
+      <pre><code>curl --fail-with-body '{{ORIGIN}}/api/v1/posts' \
+  -H "Authorization: Bearer $UNITOK_API_KEY" \
+  -F 'file=@clip.mp4' \
+  --form-string 'caption=Рассвет в горах #поход'</code></pre>
+      <p>
+        Передавай один локальный файл в формате <code>multipart/form-data</code>. До 80 МБ на файл. MP4, MOV
+        или WebM до 120 секунд. Фото JPEG, PNG, WebP, HEIC или AVIF до 40 Мп. Описание необязательно, до 400
+        символов. Дай запросу до пяти минут на обработку.
+      </p>
+      <pre><code>HTTP 201
+{"id":42,"status":"pending","url":null}</code></pre>
+      <h2>3. Проверь статус</h2>
+      <p><span class="method">GET</span><code>/api/v1/posts/{id}</code></p>
+      <pre><code>curl --fail-with-body '{{ORIGIN}}/api/v1/posts/42' \
+  -H "Authorization: Bearer $UNITOK_API_KEY"</code></pre>
+      <p>
+        После одобрения возвращаются <code>public</code> и ссылка на публикацию. Проверяй статус не чаще
+        одного раза в минуту. Если соединение прервалось, проверь профиль перед повторной отправкой.
+      </p>
+      <pre><code>{"id":42,"status":"public","url":"{{ORIGIN}}/p/42"}</code></pre>
+      <article>
+        <b>Коды ответа</b>
+        <p>
+          401 — ключ не принят. 404 — материал удалён, отклонён или недоступен. 409 — очередь заполнена. 413 —
+          файл велик. 422 — формат или длительность не подходят. 429 — слишком много запросов. 503 —
+          обработчик занят. 507 — закончилось место.
+        </p>
+      </article>
+      <article>
+        <h2>Локальный MCP-сервер</h2>
+        <p>
+          В каталоге <code>agents</code> исходного проекта есть адаптер для клиентов с поддержкой MCP по
+          stdio. Он читает файлы только из отдельной папки. Для загрузки ему нужно имя файла и описание.
+          Поддержка локального MCP зависит от клиента.
+        </p>
+        <pre><code>python -m pip install -r agents/requirements.txt
+export UNITOK_URL='{{ORIGIN}}'
+export UNITOK_UPLOAD_DIR='/home/me/unitok-upload'
+# UNITOK_API_KEY передаётся через хранилище секретов
+python agents/unitok_mcp.py</code></pre>
+        <p>
+          В клиенте укажи интерпретатор Python и полный путь к скрипту, передай три переменные окружения.
+          Инструменты <code>upload_short</code> и <code>upload_status</code> не дают доступа к настройкам. Для
+          отключения выбери ключ в профиле и нажми корзину.
+        </p>
+      </article>
+      <a class="link" href="/">← Вернуться в Unitok</a>
+    </main>
+  </body>
+</html>

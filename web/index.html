@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="theme-color" content="#0c0c0e" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Unitok" />
+    <meta
+      name="description"
+      content="Unitok — короткие видео и фотографии. Смотри, подписывайся и делись своим."
+    />
+    <meta property="og:title" content="Unitok" />
+    <!--preview-->
+    <link rel="icon" href="/static/icon.svg" />
+    <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
+    <link rel="manifest" href="/static/manifest.webmanifest" />
+    <link rel="preload" href="/static/manrope.ttf" as="font" type="font/ttf" crossorigin />
+    <link rel="stylesheet" href="/static/app.css" />
+    <title>Unitok</title>
+    <script defer src="/static/icons.js"></script>
+    <script defer src="/static/app.js"></script>
+  </head>
+  <body>
+    <aside id="rail"></aside>
+    <main id="stage">
+      <header id="top"></header>
+      <section id="feed" aria-label="Лента публикаций" tabindex="0">
+        <div class="empty"><img class="pulse" alt="Unitok" src="/static/icon.svg" width="64" /></div>
+      </section>
+      <div id="arrows"></div>
+    </main>
+    <aside id="more"></aside>
+    <nav id="nav" aria-label="Навигация"></nav>
+    <dialog id="modal" aria-labelledby="modal-title"></dialog>
+    <div id="toast" role="status" aria-live="polite"></div>
+    <noscript>Для просмотра роликов включите JavaScript.</noscript>
+  </body>
+</html>

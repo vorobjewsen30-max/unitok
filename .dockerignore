@@ -1,0 +1,13 @@
+**
+!Dockerfile
+!requirements.txt
+!deploy
+!deploy/python.lock
+!server
+!server/*.py
+!web
+!web/*
+!samples
+!samples/*
+**/__pycache__
+**/*.pyc
