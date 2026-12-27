@@ -456,6 +456,173 @@ def https_args():
     ]
 
 
+def start_worker(image):
+    jobmount = str(BASE / "jobs") + ":/jobs"
+    run(
+        *common("unitok-worker", "1024m"),
+        "--network",
+        "none",
+        "--cpus",
+        "1.0" if (os.cpu_count() or 1) == 1 else "1.4",
+        "--tmpfs",
+        "/tmp:rw,noexec,size=96m",
+        "-v",
+        jobmount,
+        image,
+    )
+
+
+def upgrade_app(p):
+    """Update an existing healthy site without changing its ingress, ports or settings."""
+    stage("CHECK_EXISTING_APP")
+    if not p or p.get("method") not in ("sni", "domain-port", "http", "alpn", "proxy"):
+        raise Stop("NEED_INSTALLED_SITE")
+    if os.environ.get("DOCKER_HOST") or os.environ.get("DOCKER_CONTEXT"):
+        raise Stop("LOCAL_DEFAULT_DOCKER_REQUIRED")
+    # Explicit local socket only. Never install packages or start the Docker daemon here.
+    os.environ["DOCKER_HOST"] = "unix:///var/run/docker.sock"
+    run("docker", "info", "--format", "{{.ServerVersion}}")
+    names = ("unitok-api", "unitok-worker")
+    for name in names:
+        if not existing(name):
+            raise Stop("MISSING_UNITOK_CONTAINER")
+        if container_id(name + "-prior"):
+            raise Stop("UNFINISHED_UPDATE")
+    for file in ("runtime.env", "settings.env", "state/unitok.sqlite"):
+        if not (BASE / file).is_file() or (BASE / file).is_symlink():
+            raise Stop("CHECK_APP_DATA")
+    for folder in ("jobs", "state"):
+        if not (BASE / folder).is_dir() or (BASE / folder).is_symlink():
+            raise Stop("CHECK_APP_DATA")
+    database = BASE / "state" / "unitok.sqlite"
+    if shutil.disk_usage(BASE).free < 1600 * 1024**2 + 2 * database.stat().st_size:
+        raise Stop("NEED_DISK_FOR_BACKUP")
+    site = health(p, False)
+    if not site or health(p, True) != site:
+        raise Stop("EXISTING_SITE_NOT_READY")
+
+    prefix = "unitok-local"
+    for target in ("media", "app"):
+        stage("BUILD_" + target.upper() + "_IMAGE")
+        run("docker", "build", "--target", target, "-t", prefix + ":" + target, ".")
+
+    # Move the known containers aside before creating either replacement.
+    # Record the IDs so that rollback never removes an unrelated container.
+    previous = {}
+    replacements = {}
+    stopped = []
+    moved = []
+    for name in names:
+        previous[name] = container_id(name)
+        if not previous[name] or not existing(name) or container_id(name + "-prior"):
+            raise Stop("CONTAINER_CHANGED")
+
+    import signal
+
+    def abort(signum, frame):
+        raise Stop("INTERRUPTED")
+
+    signals = {
+        signum: signal.signal(signum, abort)
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+    }
+    try:
+        stage("PAUSE_APP")
+        for name in names:
+            stopped.append(name)
+            run("docker", "stop", "-t", "45", previous[name])
+            run("docker", "rename", previous[name], name + "-prior")
+            moved.append(name)
+        if not free(p["inner"]):
+            raise Stop("PORT_CONFLICT")
+        stage("BACKUP_DATABASE")
+        backup = BASE / ("before-app-" + secrets.token_hex(8) + ".sqlite")
+        # Both writers have stopped. Work on a private copy, including uncheckpointed WAL,
+        # so sqlite never creates root-owned WAL or SHM files in the live data directory.
+        for suffix in ("", "-wal", "-journal"):
+            src = Path(str(database) + suffix)
+            if src.is_symlink() or (src.exists() and not src.is_file()):
+                raise Stop("CHECK_APP_DATA")
+            if src.exists():
+                shutil.copyfile(src, Path(str(backup) + suffix))
+        with contextlib.closing(sqlite3.connect(str(backup))) as dst:
+            if dst.execute("SELECT v FROM meta WHERE k='site'").fetchone() != (site,):
+                raise Stop("SITE_MISMATCH")
+            dst.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            if dst.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise Stop("DATABASE_CHECK_FAILED")
+        print("UNITOK_BACKUP=" + str(backup), flush=True)
+        heartbeat = BASE / "jobs" / "health"
+        before = heartbeat.stat().st_mtime_ns if heartbeat.is_file() else 0
+        for name, image in (("unitok-worker", "media"), ("unitok-api", "app")):
+            stage("START_" + name[7:].upper())
+            if container_id(name):
+                raise Stop("NAME_CONFLICT")
+            try:
+                if image == "media":
+                    start_worker(prefix + ":media")
+                else:
+                    start_api(p, prefix + ":app")
+            finally:
+                # A failed docker run may leave a created but stopped container.
+                current = container_id(name)
+                if current and current != previous[name] and existing(name):
+                    replacements[name] = current
+            if name not in replacements:
+                raise Stop("START_FAILED")
+        stage("VERIFY_APP")
+        for _ in range(40):
+            if (
+                heartbeat.is_file()
+                and heartbeat.stat().st_mtime_ns != before
+                and health(p, False) == site
+                and health(p, True) == site
+            ):
+                break
+            time.sleep(1)
+        else:
+            raise Stop("APP_HEALTH_FAILED")
+    except BaseException as exc:
+        # The 1.1 migration only adds fields and a table. Retain all new user data.
+        with contextlib.suppress(OSError):
+            print("UNITOK_STEP=ROLLBACK_APP", flush=True)
+        errors = []
+        for cid in reversed(list(replacements.values())):
+            errors.append(run("docker", "rm", "-f", cid, optional=True))
+        for name in reversed(stopped):
+            if name in moved:
+                errors.append(run("docker", "rename", previous[name], name, optional=True))
+            errors.append(run("docker", "start", previous[name], optional=True))
+        if any(errors):
+            raise Stop("CHECK_APP_ROLLBACK") from exc
+        raise
+    finally:
+        for signum, previous_handler in signals.items():
+            signal.signal(signum, previous_handler)
+    for cid in previous.values():
+        if run("docker", "rm", cid, optional=True):
+            print("UNITOK_WARNING=PRIOR_CONTAINER_RETAINED")
+    print("UNITOK_APP=1.1.0")
+    status(p, 5)
+
+
+def container_id(name):
+    value = run(
+        "docker",
+        "inspect",
+        "--type",
+        "container",
+        "--format",
+        "{{.Id}}",
+        name,
+        read=True,
+        optional=True,
+    )
+    if value and not re.fullmatch("[0-9a-f]{64}", value):
+        raise Stop("UNEXPECTED_CONTAINER_ID")
+    return value
+
+
 def deploy(p):
     stage("CHECK_STORAGE")
     if shutil.disk_usage(BASE).free < 1600 * 1024 * 1024:
@@ -528,20 +695,8 @@ def deploy(p):
                 contextlib.closing(sqlite3.connect(str(BASE / "previous.sqlite"))) as dst,
             ):
                 src.backup(dst)
-        jobmount = str(BASE / "jobs") + ":/jobs"
         stage("START_WORKER")
-        run(
-            *common("unitok-worker", "1024m"),
-            "--network",
-            "none",
-            "--cpus",
-            "1.0" if (os.cpu_count() or 1) == 1 else "1.4",
-            "--tmpfs",
-            "/tmp:rw,noexec,size=96m",
-            "-v",
-            jobmount,
-            prefix + ":media",
-        )
+        start_worker(prefix + ":media")
         started.append("unitok-worker")
         stage("START_API")
         start_api(p, prefix + ":app")
@@ -621,6 +776,7 @@ def main():
     ap.add_argument(
         "--proxy", action="store_true", help="TLS is terminated by an existing reverse proxy"
     )
+    ap.add_argument("--app-only", action="store_true", help="Update the API and worker on a running site")
     ap.add_argument("--status", action="store_true")
     ap.add_argument(
         "--connect",
@@ -629,6 +785,8 @@ def main():
     )
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    if a.app_only and (a.host or a.port or a.proxy or a.connect or a.status or a.dry_run):
+        raise Stop("APP_ONLY_TAKES_NO_OPTIONS")
     if not 0 <= a.port <= 65535:
         raise Stop("BAD_PORT")
     if a.dry_run and a.connect:
@@ -665,6 +823,8 @@ def main():
         if not previous:
             raise Stop("NOT_INSTALLED")
         return status(previous, 1)
+    if a.app_only:
+        return upgrade_app(previous)
     if a.connect:
         if a.host or a.proxy or a.dry_run or not previous:
             raise Stop("NEED_INSTALLED_SITE")
