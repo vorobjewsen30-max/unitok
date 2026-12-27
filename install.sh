@@ -4,8 +4,8 @@ set -euo pipefail
 unitok_install() (
     set -euo pipefail
     umask 077
-    local rev=2cdca325e4951314380aa536d23e2fb9398dae93
-    local checksum=03934f570d5282c0c12b61cd1ff856456d59cc959fe4846ef307b5e7afbfc92c
+    local rev=6bff4e941dae51ab84d47dca02c0d2a3f0012e43
+    local checksum=2114a011926f0b63bed2260f18d271a22bb3e2ee85db0c6296e553a80ee55bd8
     local work
     work="$(mktemp -d /tmp/unitok.XXXXXXXX)"
     trap 'rm -rf -- "$work"' EXIT
