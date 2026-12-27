@@ -1738,3 +1738,115 @@ progress {
   align-items: center;
   gap: 3px;
 }
+
+.navbtn .navAvatar {
+  height: 24px;
+  width: 24px;
+  border: 1.5px solid #fff9;
+  font-size: 12px;
+}
+.photoButton {
+  display: inline-flex;
+  position: relative;
+  padding: 3px;
+  border-radius: 50%;
+  background: linear-gradient(140deg, #ffc76c, #ff643d 60%, #fa4670);
+}
+.photoButton .large {
+  width: 86px;
+  height: 86px;
+  border: 3px solid #18181c;
+}
+.photoButton i {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  width: 30px;
+  height: 30px;
+  background: #fff;
+  color: #141417;
+  border: 2px solid #18181c;
+  border-radius: 50%;
+}
+.photoChoice,
+.cropper {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  padding: 8px 0;
+}
+.photoChoice .primary {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  width: 100%;
+  margin-top: 5px;
+}
+.photoChoice .large {
+  width: 108px;
+  height: 108px;
+  font-size: 43px;
+}
+.photoChoice .textbtn {
+  margin: 0;
+}
+.reviewLabel {
+  display: block;
+  margin: 10px auto 0;
+  color: #ff986a;
+  font-size: 12px;
+}
+.review.reviewPortrait .large {
+  display: block;
+  border-radius: 50%;
+  width: 108px;
+  height: 108px;
+  margin: 12px auto;
+}
+.cropWindow {
+  width: min(270px, 72vw, 39vh);
+  aspect-ratio: 1;
+  position: relative;
+  overflow: hidden;
+  border-radius: 18px;
+}
+.cropWindow:after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 2px solid #fff9;
+  border-radius: 50%;
+  box-shadow: 0 0 0 90px #07070ab8;
+  pointer-events: none;
+}
+#crop {
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+  cursor: grab;
+}
+#crop:active {
+  cursor: grabbing;
+}
+.zoomRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: min(310px, 100%);
+  color: #c5c5ce;
+}
+.zoomRow input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  accent-color: var(--pop);
+  height: 34px;
+  background: none;
+  border: 0;
+}

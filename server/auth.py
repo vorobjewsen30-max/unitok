@@ -41,7 +41,7 @@ def me(u):
     if not u:
         return None
     return {
-        **{k: u[k] for k in ("id", "name", "username", "avatar", "bio", "owner")},
+        **{k: u[k] for k in ("id", "name", "username", "avatar", "picture", "bio", "owner")},
         "sms": bool(u["phone"]),
         "can_claim": (u["username"] == OWNER and not u["owner"]),
     }
@@ -52,6 +52,10 @@ def get_me(req: Request, db=DB):
     u = user(db, req, False)
     return {
         "user": me(u),
+        "avatar_upload": True,
+        "pending_picture": scalar(db, "SELECT picture FROM avatars WHERE uid=?", u["id"])
+        if u
+        else None,
         "sms_ready": SMS_READY,
         "unread": scalar(db, "SELECT count(*) FROM notices WHERE uid=? AND seen=0", u["id"])
         if u
@@ -154,7 +158,10 @@ def check(req: Request, res: Response, data: dict, db=DB):
     c = verify_sms(db, data, "login")
     with tx(db):
         u = one(
-            db, "SELECT * FROM users WHERE id=? AND phone=? AND disabled=0", c["uid"], c["phone"]
+            db,
+            "SELECT * FROM users WHERE id=? AND phone=? AND disabled=0",
+            c["uid"],
+            c["phone"],
         )
         if not u:
             fail(403, "Повторите вход")
@@ -188,7 +195,8 @@ def change_password(req: Request, res: Response, data: dict, db=DB):
     value = pw_hash(data.get("new_password"))
     with tx(db):
         if not db.execute(
-            "UPDATE users SET password=? WHERE id=? AND password=?", (value, u["id"], u["password"])
+            "UPDATE users SET password=? WHERE id=? AND password=?",
+            (value, u["id"], u["password"]),
         ).rowcount:
             fail(409, "Войдите снова")
         revoke_all(db, u)
@@ -217,7 +225,11 @@ def sms_check(req: Request, res: Response, data: dict, db=DB):
         user(db, req)
         db.execute(
             "UPDATE users SET phone=?,recovery=? WHERE id=?",
-            (c["phone"] if recovery else None, digest(recovery) if recovery else None, u["id"]),
+            (
+                c["phone"] if recovery else None,
+                digest(recovery) if recovery else None,
+                u["id"],
+            ),
         )
         revoke_all(db, u)
         session(db, res, u)
@@ -228,7 +240,9 @@ def sms_check(req: Request, res: Response, data: dict, db=DB):
 def keys(req: Request, db=DB):
     u = user(db, req)
     return rows(
-        db, "SELECT id,label,tail,created,used FROM api_keys WHERE uid=? ORDER BY id DESC", u["id"]
+        db,
+        "SELECT id,label,tail,created,used FROM api_keys WHERE uid=? ORDER BY id DESC",
+        u["id"],
     )
 
 

@@ -31,12 +31,14 @@ source+="  static final String ORIGIN = "+json.dumps(origin)+";\n"
 source+="  static final String SITE = "+json.dumps(site)+";\n}\n"
 Path(sys.argv[1]).write_text(source)
 PY
+mkdir -p "$tempdir/assets"
+cp ../web/{app.js,icons.js,app.css} "$tempdir/assets/"
 "$BUILD_TOOLS/aapt2" compile --dir res -o "$tempdir/res.zip"
-"$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest AndroidManifest.xml \
+"$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest AndroidManifest.xml -A "$tempdir/assets" \
   --java "$tempdir/gen" --min-sdk-version 29 --target-sdk-version 35 \
   -o "$tempdir/raw.apk" "$tempdir/res.zip"
 javac --release 8 -encoding UTF-8 -classpath "$ANDROID_JAR" -d "$tempdir/classes" \
-  "$tempdir/gen/Server.java" "$tempdir/gen/app/stasya/unitok/R.java" src/MainActivity.java
+  "$tempdir/gen/Server.java" "$tempdir/gen/app/stasya/unitok/R.java" src/*.java
 jar cf "$tempdir/app.jar" -C "$tempdir/classes" .
 "$BUILD_TOOLS/d8" --release --min-api 29 --lib "$ANDROID_JAR" --output "$tempdir/dex" "$tempdir/app.jar"
 (cd "$tempdir/dex" && zip -q -0 ../raw.apk classes*.dex)
@@ -47,3 +49,18 @@ jar cf "$tempdir/app.jar" -C "$tempdir/classes" .
 "$BUILD_TOOLS/apksigner" verify --verbose --print-certs build/Unitok.apk
 "$BUILD_TOOLS/zipalign" -c -p 4 build/Unitok.apk
 sha256sum build/Unitok.apk
+
+if [[ "${1:-}" == "--release" ]]; then
+  # Only the public APK and signed feed are written to the public channel.
+  apk=build/Unitok.apk
+  cert=$("$BUILD_TOOLS/apksigner" verify --print-certs "$apk" |
+    sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p')
+  [[ $cert =~ ^[0-9a-f]{64}$ ]] || { echo "Expected exactly one signer" >&2; exit 1; }
+  info=$("$BUILD_TOOLS/aapt" dump badging "$apk" | sed -n '1p')
+  pattern="^package: name='app.stasya.unitok' versionCode='([0-9]+)' versionName='([0-9.]+)' "
+  [[ $info =~ $pattern ]] || { echo "Unexpected package" >&2; exit 1; }
+  code=${BASH_REMATCH[1]}
+  version=${BASH_REMATCH[2]}
+  javac -encoding UTF-8 -d "$tempdir/channel" src/Release.java "$tempdir/gen/Server.java" tools/SignRelease.java
+  java -cp "$tempdir/channel" app.stasya.unitok.SignRelease "$apk" ../releases/android "$code" "$version" "$cert"
+fi

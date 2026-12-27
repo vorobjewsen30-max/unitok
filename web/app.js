@@ -21,19 +21,24 @@ const btn = (a, k, title, cls = "", size = 23) =>
 const line = (a, k, title, sub = "", cls = "") =>
   `<button class="line ${cls}" data-do="${a}">${icon(k, 22)}<span>${esc(title)}${sub ? `<small>${esc(sub)}</small>` : ""}</span>${icon("right", 16)}</button>`;
 const avatar = (u, cls = "") =>
-  u.avatar === -1
-    ? `<img class="avatar ${cls}" src="/static/icon.svg" alt="">`
-    : `<span class="avatar av${u.avatar} ${cls}">${esc(Array.from(u.name || u.username || "U")[0].toUpperCase())}</span>`;
+  /^[0-9a-f]{32}\.jpg$/.test(u.picture)
+    ? `<img class="avatar ${cls}" src="/api/avatar/${u.picture}" alt="" decoding="async">`
+    : u.avatar === -1
+      ? `<img class="avatar ${cls}" src="/static/icon.svg" alt="">`
+      : `<span class="avatar av${u.avatar} ${cls}">${esc(Array.from(u.name || u.username || "U")[0].toUpperCase())}</span>`;
 const blank = (k, title, body = "") =>
   `<div class="blank">${icon(k, 36)}<b>${esc(title)}</b><small>${esc(body)}</small></div>`;
 const spinner = '<span class="spin" aria-label="Загрузка"></span>';
 let me = null,
   smsReady = false,
+  avatarUpload = false,
+  pendingPicture = null,
   unread = 0,
   mode = "all",
   items = [],
   active = 0,
-  muted = true,
+  muted = false,
+  soundBlocked = false,
   seq = 0,
   cursor = 0,
   moreLoading = false,
@@ -49,6 +54,9 @@ let clickAt = 0,
   inFlight = false,
   screen = "",
   savedMenu = null;
+try {
+  muted = localStorage.getItem("unitok.muted") === "1";
+} catch {}
 const pendingViews = new Set(),
   actions = {};
 function toast(s) {
@@ -96,6 +104,8 @@ async function account() {
   const r = await api("me");
   me = r.user;
   smsReady = r.sms_ready;
+  avatarUpload = !!r.avatar_upload;
+  pendingPicture = r.pending_picture;
   unread = r.unread;
   nav();
 }
@@ -108,7 +118,7 @@ function nav() {
     ["mine", "user", "Профиль"],
   ];
   const link = ([act, k, title], desk = false) =>
-    `<button data-do="${act}" aria-label="${title}" class="navbtn ${act === "home" && (mode === "all" || mode === "following") ? "selected" : ""} ${act === "upload" ? "newpost" : ""}">${icon(k, desk ? 23 : 24, act === "home")}<span>${title}</span>${act === "inbox" && unread ? '<i class="dot"></i>' : ""}</button>`;
+    `<button data-do="${act}" aria-label="${title}" class="navbtn ${act === "home" && (mode === "all" || mode === "following") ? "selected" : ""} ${act === "upload" ? "newpost" : ""}">${act === "mine" && me ? avatar(me, "navAvatar") : icon(k, desk ? 23 : 24, act === "home")}<span>${title}</span>${act === "inbox" && unread ? '<i class="dot"></i>' : ""}</button>`;
   $("#nav").innerHTML = n.map((it) => link(it)).join("");
   $("#rail").innerHTML =
     brand +
@@ -181,7 +191,7 @@ function slide(p) {
   const audio = p.audio ? p.audio + " · Unitok" : "Оригинальный звук · @" + p.username;
   return `<article class="slide" data-id="${p.id}"><div class="frame"><div class="clip">
  <img class="fog" src="${poster}" alt="" loading="lazy">
- ${video ? `<video playsinline loop muted preload="none" poster="${poster}" data-src="/media/${p.id}/play" aria-label="Ролик @${esc(p.username)}"></video>` : `<img class="photo" src="/media/${p.id}/play" loading="lazy" alt="${esc(p.caption)}">`}
+ ${video ? `<video playsinline loop preload="none" poster="${poster}" data-src="/media/${p.id}/play" aria-label="Ролик @${esc(p.username)}"></video>` : `<img class="photo" src="/media/${p.id}/play" loading="lazy" alt="${esc(p.caption)}">`}
  <div class="shade"></div>
  <button class="tap" data-do="tap:${p.id}" aria-label="${video ? "Пауза или воспроизведение" : "Фото"}"><span class="playmark">${icon("play", 30, true)}</span></button>
  <div class="cliptop">${video ? btn("mute", "mute", "Включить звук", "glass sound", 19) : `<span class="glass photoTag">${icon("image", 16)} Фото</span>`}
@@ -253,16 +263,42 @@ function soundUI() {
 }
 function play(v) {
   if (!v || document.hidden || modal.open) return;
+  const ticket = (v.playTicket || 0) + 1;
+  v.playTicket = ticket;
   v.muted = muted;
   v.play().catch((e) => {
-    if (e.name === "AbortError" || !v.isConnected) return;
+    if (
+      e.name === "AbortError" ||
+      v.playTicket !== ticket ||
+      !v.isConnected ||
+      !v.closest(".active") ||
+      document.hidden ||
+      modal.open ||
+      pauseID
+    )
+      return;
     if (!muted && e.name === "NotAllowedError") {
+      // A browser autoplay policy is temporary. Only a deliberate mute is persisted.
       muted = true;
+      soundBlocked = true;
       soundUI();
       play(v);
     } else v.closest("article").classList.add("paused");
   });
 }
+function resumeAudio() {
+  if (!soundBlocked || document.hidden || modal.open) return;
+  muted = soundBlocked = false;
+  soundUI();
+  if (!pauseID) play($("article.active video"));
+}
+feed.addEventListener(
+  "touchend",
+  (event) => {
+    if (event.isTrusted && !event.target.closest('[data-do="mute"],.tap')) resumeAudio();
+  },
+  { passive: true },
+);
 function activate(i, force = false) {
   if (!items[i] || (!force && active === i)) return;
   if (active !== i) {
@@ -567,9 +603,9 @@ function settings() {
     }
  ${line("docs", "code", "API для агентов")}
  ${line("rules", "flag", "Правила сообщества")}
- ${line("install", "home", "Unitok на iPhone")}
+ ${android ? (/UnitokAndroid\/1\.0(?:\s|$)/.test(navigator.userAgent) ? "" : line("updates", "download", "Проверить обновления", "Android · " + (navigator.userAgent.match(/UnitokAndroid\/([0-9.]+)/)?.[1] || "Unitok"))) : line("install", "home", "Unitok на iPhone")}
  ${me ? line("logout", "logout", "Выйти", "", "danger") : ""}
- <small class="fineprint">Unitok 1.0 · ${esc(location.host)}</small>`,
+ <small class="fineprint">Unitok 1.1 · ${esc(location.host)}</small>`,
     null,
     "settings",
   );
@@ -629,10 +665,140 @@ async function copy(value) {
 function grid(posts) {
   return `<div class="grid">${posts.map((p) => `<button data-do="open:${p.id}"><img loading="lazy" src="/media/${p.id}/cover" alt="${esc(p.caption)}"><span>${p.status === "pending" ? "На проверке" : p.kind === "video" ? icon("play", 13, true) + timer(p.duration) : icon("image", 17)}</span></button>`).join("")}</div>`;
 }
+function photoButton(u) {
+  return `<button type="button" class="photoButton" aria-label="Изменить фото профиля" data-do="avatarEditor">${avatar(u, "large")}<i>${icon("camera", 16)}</i></button>`;
+}
+async function refreshAvatar(message) {
+  await account();
+  if (!me) return;
+  items
+    .filter((p) => p.uid === me.id)
+    .forEach((p) => {
+      Object.assign(p, { picture: me.picture, avatar: me.avatar, name: me.name });
+      const old = $('article[data-id="' + p.id + '"] .byline .avatar');
+      if (old) old.outerHTML = avatar(me);
+    });
+  await profile(me.id);
+  toast(message);
+}
+function avatarEditor() {
+  if (!guard()) return;
+  sheet(
+    "Фото профиля",
+    `<div class="photoChoice">
+    ${avatar({ ...me, picture: pendingPicture || me.picture }, "large")}
+    <b>${pendingPicture ? "Новое фото на проверке" : "@" + esc(me.username)}</b>
+    <small>${me.owner ? "Фото будет видно в профиле, ленте и комментариях." : "Новое фото появится у всех после проверки."}</small>
+    <label class="primary">${icon("image", 20)} Выбрать из галереи<input id="portrait" hidden type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif"></label>
+    ${me.picture || pendingPicture ? '<button class="textbtn danger" data-do="clearAvatar">Убрать фото</button>' : ""}
+    <button class="textbtn" data-do="edit">Выбрать цвет инициала</button>
+    </div>`,
+    () => profile(me.id),
+  );
+  const input = $("#portrait");
+  input.onchange = async () => {
+    const file = input.files[0];
+    if (!file) return;
+    input.value = "";
+    if (!file.size || file.size > 20 * 1024 * 1024 || !file.type.startsWith("image/"))
+      return toast("Выберите фотографию до 20 МБ");
+    const image = new Image();
+    const url = URL.createObjectURL(file);
+    try {
+      image.src = url;
+      await image.decode();
+      if (!input.isConnected) return;
+      if (
+        Math.min(image.naturalWidth, image.naturalHeight) < 64 ||
+        image.naturalWidth * image.naturalHeight > 40000000
+      )
+        return toast("Нужно фото от 64 пикселей и до 40 Мп");
+      cropAvatar(image);
+    } catch {
+      if (input.isConnected) toast("Не удалось открыть фото. Попробуйте JPEG или PNG.");
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  };
+}
+function cropAvatar(image) {
+  sheet(
+    "Выберите фрагмент",
+    `<form class="cropper">
+    <div class="cropWindow"><canvas id="crop" width="512" height="512" aria-label="Перемещайте изображение пальцем"></canvas></div>
+    <small>Перетащите фото и настройте масштаб</small>
+    <div class="zoomRow">${icon("image", 16)}<input type="range" min="1" max="4" step="0.01" value="1" aria-label="Масштаб">${icon("image", 24)}</div>
+    ${cta(me.owner ? "Сохранить фото" : "Отправить на проверку")}</form>`,
+    avatarEditor,
+  );
+  const canvas = $("#crop"),
+    ctx = canvas.getContext("2d", { alpha: false });
+  const zoom = $(".zoomRow input");
+  let x = 0,
+    y = 0,
+    drag = null;
+  function paint() {
+    const scale = (512 * Number(zoom.value)) / Math.min(image.naturalWidth, image.naturalHeight);
+    const w = image.naturalWidth * scale,
+      h = image.naturalHeight * scale;
+    x = Math.max(256 - w / 2, Math.min(w / 2 - 256, x));
+    y = Math.max(256 - h / 2, Math.min(h / 2 - 256, y));
+    ctx.fillStyle = "#151519";
+    ctx.fillRect(0, 0, 512, 512);
+    ctx.drawImage(image, 256 - w / 2 + x, 256 - h / 2 + y, w, h);
+  }
+  canvas.onpointerdown = (e) => {
+    if (!e.isPrimary) return;
+    canvas.setPointerCapture(e.pointerId);
+    drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
+  };
+  canvas.onpointermove = (e) => {
+    if (drag?.id !== e.pointerId) return;
+    const k = 512 / canvas.clientWidth;
+    x += (e.clientX - drag.x) * k;
+    y += (e.clientY - drag.y) * k;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    paint();
+  };
+  canvas.onlostpointercapture = () => {
+    drag = null;
+  };
+  zoom.oninput = paint;
+  paint();
+  form(async () => {
+    inFlight = true;
+    try {
+      const out = document.createElement("canvas");
+      out.width = out.height = 512;
+      const square = out.getContext("2d");
+      square.fillStyle = "#151519";
+      square.fillRect(0, 0, 512, 512);
+      square.beginPath();
+      square.arc(256, 256, 256, 0, Math.PI * 2);
+      square.clip();
+      square.drawImage(canvas, 0, 0);
+      const photo = await new Promise((resolve) => out.toBlob(resolve, "image/jpeg", 0.92));
+      if (!photo) throw Error("Не удалось подготовить фото");
+      const data = new FormData();
+      data.append("file", photo, "avatar.jpg");
+      const res = await fetch("/api/avatar", { method: "POST", headers: { "X-Unitok": "1" }, body: data });
+      const result = await res.json().catch(() => ({}));
+      if (!res.ok) throw Error(result.detail || "Не удалось сохранить фото");
+      await refreshAvatar(
+        result.status === "pending" ? "Фото отправлено на проверку" : "Фото профиля обновлено",
+      );
+    } finally {
+      inFlight = false;
+    }
+  });
+}
+
 function edit() {
   sheet(
     "Профиль",
-    `<form><div class="avatars">${[0, 1, 2, 3, 4, 5].map((i) => `<label><input type="radio" name="avatar" value="${i}" ${me.avatar === i ? "checked" : ""}>${avatar({ ...me, avatar: i })}</label>`).join("")}</div>
+    `${avatarUpload ? `<div class="photoChoice">${photoButton({ ...me, picture: pendingPicture || me.picture })}<button class="textbtn" data-do="avatarEditor">${pendingPicture ? "Фото на проверке" : "Изменить фото"}</button></div>` : ""}
+  <form><small>Цвет инициала</small><div class="avatars">${[0, 1, 2, 3, 4, 5].map((i) => `<label><input type="radio" name="avatar" value="${i}" ${me.avatar === i ? "checked" : ""}>${avatar({ ...me, picture: null, avatar: i })}</label>`).join("")}</div>
  <label>Имя<input name="name" required value="${esc(me.name)}" maxlength="30"></label>
  <label>О себе<textarea name="bio" maxlength="140">${esc(me.bio)}</textarea></label>
  ${me.owner ? "" : "<small>Имя и описание будут видны после проверки.</small>"}${cta("Сохранить")}</form>`,
@@ -640,9 +806,7 @@ function edit() {
   );
   form(async (data) => {
     const r = await api("profile", { ...data, avatar: +data.avatar });
-    await account();
-    await profile(me.id);
-    toast(r.status === "pending" ? "Профиль отправлен на проверку" : "Изменения сохранены");
+    await refreshAvatar(r.status === "pending" ? "Профиль отправлен на проверку" : "Изменения сохранены");
   });
 }
 function gridPaging(link, data) {
@@ -673,7 +837,7 @@ async function profile(uid) {
   const [u, p] = await Promise.all([api("profile/" + uid), api("feed?author=" + uid)]);
   sheet(
     "@" + u.username,
-    `<div class="profilehead">${avatar(u, "large")}<h2>${esc(u.name)} ${tag(u)}</h2>
+    `<div class="profilehead">${self && avatarUpload ? photoButton(u) : avatar(u, "large")}${self && pendingPicture ? '<button class="reviewLabel" data-do="avatarEditor">Новое фото на проверке</button>' : ""}<h2>${esc(u.name)} ${tag(u)}</h2>
  <div class="stats">${[
    [u.subscriptions, "Подписки"],
    [u.followers, "Подписчики"],
@@ -809,6 +973,8 @@ async function inbox() {
     post_no: "Публикация отклонена",
     comment_ok: "Комментарий одобрен",
     comment_no: "Комментарий отклонён",
+    avatar_ok: "Фото профиля одобрено",
+    avatar_no: "Фото профиля отклонено",
     profile_ok: "Профиль обновлён",
     profile_no: "Изменения профиля отклонены",
   };
@@ -974,6 +1140,12 @@ async function moderation() {
           `<div class="review">${author(c)}<p>${esc(c.body)}</p><button class="link" data-do="open:${c.pid}">Открыть публикацию</button>${decisions("comment", c.id)}</div>`,
       )
       .join("") +
+    (r.avatars || [])
+      .map(
+        (p) =>
+          `<div class="review reviewPortrait">${author(p)}${avatar(p, "large")}${decisions("avatar", p.id)}</div>`,
+      )
+      .join("") +
     r.profiles
       .map(
         (p) =>
@@ -993,7 +1165,7 @@ async function moderation() {
   sheet(
     "Модерация",
     `<h3>Жалобы · ${r.reports.length}</h3>${reports || "<small>Открытых жалоб нет</small>"}
- <h3>На проверке · ${r.posts.length + r.comments.length + r.profiles.length}</h3>${queues || blank("check", "Всё проверено")}
+ <h3>На проверке · ${r.posts.length + r.comments.length + r.profiles.length + (r.avatars?.length || 0)}</h3>${queues || blank("check", "Всё проверено")}
  ${r.banned.length ? "<h3>Заблокированы</h3>" + r.banned.map((u) => line("mod:user:" + u.id + ":unban", "block", "Разблокировать @" + u.username)).join("") : ""}`,
     settings,
     "mod",
@@ -1016,7 +1188,11 @@ Object.assign(actions, {
   prev: () => go(active - 1),
   tap,
   mute: () => {
+    soundBlocked = false;
     muted = !muted;
+    try {
+      localStorage.setItem("unitok.muted", muted ? "1" : "0");
+    } catch {}
     soundUI();
     const v = $("article.active video");
     if (v) {
@@ -1038,6 +1214,21 @@ Object.assign(actions, {
   keys,
   moderation,
   edit,
+  avatarEditor,
+  clearAvatar: () =>
+    ask(
+      "Убрать фото?",
+      "Вернётся цветной инициал. Фото на проверке тоже будет удалено.",
+      "Убрать",
+      async () => {
+        await api("avatar/remove", {});
+        await refreshAvatar("Фото удалено");
+      },
+      avatarEditor,
+    ),
+  updates: () => {
+    location.href = "unitok-action://update";
+  },
   close: () => hide(),
   back: () => (returnTo ? returnTo() : hide()),
   login: () => login(),
@@ -1181,6 +1372,10 @@ document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-do]");
   if (!b || inFlight) return;
   const [name, ...parts] = b.dataset.do.split(":");
+  if (e.isTrusted && soundBlocked && name !== "mute") {
+    resumeAudio();
+    if (name === "tap" && !pauseID && !modal.open) return;
+  }
   const fn = actions[name];
   if (!fn) return;
   try {
@@ -1221,6 +1416,7 @@ modal.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if (modal.open || e.altKey || e.ctrlKey || e.metaKey) return;
+  if (e.isTrusted && e.code !== "KeyM") resumeAudio();
   const key = { ArrowDown: "next", ArrowUp: "prev", KeyM: "mute", Space: "pause" }[e.code];
   if (key) {
     e.preventDefault();

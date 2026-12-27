@@ -21,7 +21,13 @@ def photo(src, d, head):
             fmt = "png_pipe"
         elif head.startswith(b"RIFF") and head[8:12] == b"WEBP":
             fmt = "webp_pipe"
-        elif head[4:8] == b"ftyp" and head[8:12] in (b"heic", b"heix", b"mif1", b"avif", b"hevc"):
+        elif head[4:8] == b"ftyp" and head[8:12] in (
+            b"heic",
+            b"heix",
+            b"mif1",
+            b"avif",
+            b"hevc",
+        ):
             converted = Path(working) / "first.jpg"
             process(
                 [
@@ -41,7 +47,13 @@ def photo(src, d, head):
         w, h = v["width"], v["height"]
         if not (w * h <= 40_000_000 and min(w, h) >= 24 and max(w, h) <= 16000):
             raise ValueError()
-        for name, limit, q in (("main.jpg", 2160, 2), ("poster.jpg", 640, 4)):
+        avatar = (d / "avatar").is_file()
+        if avatar and (w != h or w > 1024 or w < 64 or fmt != "jpeg_pipe"):
+            raise ValueError()
+        outputs = (
+            (("avatar.jpg", 512, 3),) if avatar else (("main.jpg", 2160, 2), ("poster.jpg", 640, 4))
+        )
+        for name, limit, q in outputs:
             scale = f"scale=w='min(iw,{limit})':h='min(ih,{limit})':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
             process(
                 [
@@ -73,7 +85,7 @@ def photo(src, d, head):
                     str(d / name),
                 ]
             )
-    return {"kind": "photo", "duration": 0}
+    return {"kind": "avatar" if avatar else "photo", "duration": 0}
 
 
 def process(cmd, timeout=15):
@@ -113,6 +125,8 @@ def transform(d):
     src = d / "input"
     with src.open("rb") as f:
         head = f.read(40)
+    if (d / "avatar").is_file() and not head.startswith(b"\xff\xd8\xff"):
+        raise ValueError()
     if (
         head.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n"))
         or head[8:12] == b"WEBP"

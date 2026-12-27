@@ -160,6 +160,71 @@ class Checks(unittest.TestCase):
         self.assertEqual(agent.get("/api/moderation").status_code, 401)
         self.assertEqual(agent.post("/api/profile", json={"owner": True}).status_code, 403)
         self.assertEqual(agent.get("/api/v1/posts/%s" % pid).status_code, 404)
+        # Avatars are absent from the feed as standalone posts. Pending content stays private.
+        square = subprocess.check_output(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(ROOT / "samples/dog.jpg"),
+                "-vf",
+                "scale=512:512",
+                "-frames:v",
+                "1",
+                "-threads",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-",
+            ]
+        )
+        avatar = {"file": ("profile.jpg", square, "image/jpeg")}
+        self.assertEqual(agent.post("/api/avatar", files=avatar).status_code, 403)
+        self.assertEqual(client().post("/api/avatar", files=avatar).status_code, 401)
+        self.assertEqual(
+            alice.post("/api/avatar", files={"file": ("a.jpg", b"text")}).status_code, 422
+        )
+        self.assertEqual(
+            alice.post("/api/avatar", files={"file": ("a.jpg", b"x" * 2300000)}).status_code, 413
+        )
+        self.assertEqual(good(alice.post("/api/avatar", files=avatar))["status"], "pending")
+        waiting = get(admin, "moderation")["avatars"][0]
+        path = "/api/avatar/" + waiting["picture"]
+        self.assertEqual(get(alice, "me")["pending_picture"], waiting["picture"])
+        self.assertNotIn(waiting["picture"], str(get(bob, "profile/" + str(a["id"]))))
+        self.assertEqual(bob.get(path).status_code, 404)
+        self.assertEqual(client().get(path).status_code, 404)
+        self.assertEqual(alice.get(path).status_code, 200)
+        self.assertEqual(admin.get(path).status_code, 200)
+        self.assertEqual(
+            bob.post(f"/api/moderation/avatar/{waiting['id']}/approve", json={}).status_code, 403
+        )
+        good(alice.post("/api/avatar", files=avatar))
+        self.assertEqual(
+            admin.post(f"/api/moderation/avatar/{waiting['id']}/approve", json={}).status_code, 404
+        )
+        self.assertEqual(alice.get(path).status_code, 404)
+        queue = get(admin, "moderation")["avatars"][0]
+        post(admin, f"moderation/avatar/{queue['id']}/approve")
+        path = "/api/avatar/" + queue["picture"]
+        self.assertEqual(bob.get(path).headers["content-type"], "image/jpeg")
+        self.assertEqual(get(bob, "feed?pid=" + str(pid))["items"][0]["picture"], queue["picture"])
+        self.assertEqual(get(alice, "me")["user"]["picture"], queue["picture"])
+        post(alice, f"links/{b['id']}/block", on=True)
+        self.assertEqual(bob.get(path).status_code, 404)
+        post(alice, f"links/{b['id']}/block", on=False)
+        good(alice.post("/api/avatar", files=avatar))
+        other = get(admin, "moderation")["avatars"][0]
+        post(admin, f"moderation/avatar/{other['id']}/reject")
+        self.assertEqual(alice.get("/api/avatar/" + other["picture"]).status_code, 404)
+        self.assertEqual(bob.get(path).status_code, 200)
+        post(alice, "avatar/remove")
+        self.assertEqual(admin.get(path).status_code, 404)
+        self.assertEqual(good(admin.post("/api/avatar", files=avatar))["status"], "public")
+        post(admin, "avatar/remove")
         video = (ROOT / "samples/dawn.mp4").read_bytes()
         clip = good(
             agent.post(

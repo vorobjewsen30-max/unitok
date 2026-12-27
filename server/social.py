@@ -19,7 +19,7 @@ def visible(alias="u"):
 
 
 FIELDS = """SELECT p.id,p.uid,p.kind,p.caption,p.duration,p.status,p.created,p.audio,p.views,p.agent,
-    u.username,u.avatar,u.name,u.owner,
+    u.username,u.avatar,u.picture,u.name,u.owner,
     (SELECT count(*) FROM reactions r WHERE r.pid=p.id AND r.kind='like') likes,
     (SELECT count(*) FROM reactions r WHERE r.pid=p.id AND r.kind='save') saves,
     (SELECT count(*) FROM comments c JOIN users cu ON cu.id=c.uid WHERE c.pid=p.id AND c.status='public' AND cu.disabled=0) comments,
@@ -77,7 +77,7 @@ def people(req: Request, q: str = "", db=DB):
     u, uid = who(db, req)
     db.create_function("fold", 1, str.casefold)
     query = (
-        "SELECT u.id,u.username,u.name,u.avatar,u.owner FROM users u WHERE "
+        "SELECT u.id,u.username,u.name,u.avatar,u.picture,u.owner FROM users u WHERE "
         + visible()
         + " AND instr(fold('@'||u.username||' '||u.name),:q)>0 ORDER BY u.id DESC LIMIT 24"
     )
@@ -88,7 +88,9 @@ def people(req: Request, q: str = "", db=DB):
 def profile(req: Request, uid: int, db=DB):
     u, self = who(db, req)
     p = one(
-        db, "SELECT id,username,name,avatar,bio,owner FROM users WHERE id=? AND disabled=0", uid
+        db,
+        "SELECT id,username,name,avatar,picture,bio,owner FROM users WHERE id=? AND disabled=0",
+        uid,
     )
     if not p or blocked(db, self, uid):
         fail(404, "Профиль недоступен")
@@ -104,7 +106,12 @@ def profile(req: Request, uid: int, db=DB):
             uid,
         ),
         "following": bool(
-            scalar(db, "SELECT 1 FROM links WHERE uid=? AND target=? AND kind='follow'", self, uid)
+            scalar(
+                db,
+                "SELECT 1 FROM links WHERE uid=? AND target=? AND kind='follow'",
+                self,
+                uid,
+            )
         ),
     }
 
@@ -120,7 +127,8 @@ def edit(req: Request, data: dict, db=DB):
         fail(400, "Выберите аватар")
     if u["owner"]:
         db.execute(
-            "UPDATE users SET name=?,bio=?,avatar=? WHERE id=?", (name, bio, avatar, u["id"])
+            "UPDATE users SET name=?,bio=?,avatar=? WHERE id=?",
+            (name, bio, avatar, u["id"]),
         )
     else:
         db.execute("UPDATE users SET avatar=? WHERE id=?", (avatar, u["id"]))
@@ -156,13 +164,17 @@ def link(req: Request, target: int, kind: str, data: dict, db=DB):
                 fail(403, "Подписка недоступна")
             if (
                 db.execute(
-                    "INSERT OR IGNORE INTO links VALUES(?,?,?,?)", (uid, target, kind, now())
+                    "INSERT OR IGNORE INTO links VALUES(?,?,?,?)",
+                    (uid, target, kind, now()),
                 ).rowcount
                 and kind == "follow"
             ):
                 note(db, target, uid, "follow")
         else:
-            db.execute("DELETE FROM links WHERE uid=? AND target=? AND kind=?", (uid, target, kind))
+            db.execute(
+                "DELETE FROM links WHERE uid=? AND target=? AND kind=?",
+                (uid, target, kind),
+            )
     return {"ok": True}
 
 
@@ -171,7 +183,7 @@ def blocks(req: Request, db=DB):
     u = user(db, req)
     return rows(
         db,
-        "SELECT u.id,u.username,u.avatar FROM links l JOIN users u ON l.target=u.id WHERE l.kind='block' AND l.uid=?",
+        "SELECT u.id,u.username,u.avatar,u.picture FROM links l JOIN users u ON l.target=u.id WHERE l.kind='block' AND l.uid=?",
         u["id"],
     )
 
@@ -199,13 +211,17 @@ def react(req: Request, pid: int, data: dict, db=DB):
         if data["on"]:
             if (
                 db.execute(
-                    "INSERT OR IGNORE INTO reactions VALUES(?,?,?,?)", (uid, pid, kind, now())
+                    "INSERT OR IGNORE INTO reactions VALUES(?,?,?,?)",
+                    (uid, pid, kind, now()),
                 ).rowcount
                 and kind == "like"
             ):
                 note(db, p["uid"], uid, "like", pid)
         else:
-            db.execute("DELETE FROM reactions WHERE uid=? AND pid=? AND kind=?", (uid, pid, kind))
+            db.execute(
+                "DELETE FROM reactions WHERE uid=? AND pid=? AND kind=?",
+                (uid, pid, kind),
+            )
         return {
             "on": data["on"],
             "count": scalar(db, "SELECT count(*) FROM reactions WHERE pid=? AND kind=?", pid, kind),
@@ -217,7 +233,7 @@ def comments(req: Request, pid: int, before: int = Query(0, ge=0, lt=2**63), db=
     u, uid = who(db, req)
     accessible(db, pid, u, True)
     sql = (
-        """SELECT c.id,c.body,c.uid,c.created,c.status,u.username,u.name,u.avatar,u.owner
+        """SELECT c.id,c.body,c.uid,c.created,c.status,u.username,u.name,u.avatar,u.picture,u.owner
         FROM comments c JOIN users u ON u.id=c.uid WHERE c.pid=:pid AND (c.status='public' OR (c.uid=:me AND c.status='pending'))
         AND (:before=0 OR c.id<:before) AND """
         + visible()
@@ -250,7 +266,7 @@ def notices(req: Request, db=DB):
     with tx(db):
         result = rows(
             db,
-            """SELECT n.*,u.avatar,u.username,u.name FROM notices n JOIN users u ON u.id=n.actor
+            """SELECT n.*,u.avatar,u.picture,u.username,u.name FROM notices n JOIN users u ON u.id=n.actor
             WHERE n.uid=? AND u.disabled=0 ORDER BY n.id DESC LIMIT 60""",
             u["id"],
         )
@@ -327,6 +343,11 @@ def moderation(req: Request, db=DB):
             """SELECT c.id,c.pid,c.uid,c.body,u.username FROM comments c JOIN users u ON u.id=c.uid
             WHERE c.status='pending' AND u.disabled=0 ORDER BY c.id LIMIT 60""",
         ),
+        "avatars": rows(
+            db,
+            """SELECT a.id,a.uid,a.picture,u.username FROM avatars a JOIN users u ON u.id=a.uid
+            WHERE u.disabled=0 ORDER BY a.id LIMIT 40""",
+        ),
         "profiles": rows(
             db,
             """SELECT p.uid AS id,p.uid,p.name,p.bio,u.username FROM profiles p JOIN users u ON u.id=p.uid
@@ -350,7 +371,30 @@ def review(req: Request, subject: str, target: int, action: str, db=DB):
     files = []
     with tx(db):
         admin = user(db, req, True, True)
-        if subject in ("post", "comment", "profile") and action in ("approve", "reject"):
+        if subject == "avatar" and action in ("approve", "reject"):
+            # Immutable queue IDs bind the decision to the exact photo that was reviewed.
+            row = one(db, "SELECT * FROM avatars WHERE id=?", target)
+            if not row:
+                fail(404, "Фото уже проверено или заменено")
+            uid = row["uid"]
+            if action == "approve":
+                old = scalar(db, "SELECT picture FROM users WHERE id=?", uid)
+                db.execute("UPDATE users SET picture=? WHERE id=?", (row["picture"], uid))
+                if old:
+                    files.append(old)
+            else:
+                files.append(row["picture"])
+            db.execute("DELETE FROM avatars WHERE id=?", (target,))
+            note(
+                db,
+                uid,
+                admin["id"],
+                "avatar_ok" if action == "approve" else "avatar_no",
+            )
+        elif subject in ("post", "comment", "profile") and action in (
+            "approve",
+            "reject",
+        ):
             ok = action == "approve"
             table = subject + "s"
             row = (
@@ -371,7 +415,8 @@ def review(req: Request, subject: str, target: int, action: str, db=DB):
                 files = remove(db, subject, target)
             elif subject == "post":
                 db.execute(
-                    "UPDATE posts SET status='public',published=? WHERE id=?", (now(), target)
+                    "UPDATE posts SET status='public',published=? WHERE id=?",
+                    (now(), target),
                 )
             else:
                 db.execute("UPDATE comments SET status='public' WHERE id=?", (target,))

@@ -22,6 +22,8 @@ if not SECURE and HOST.split(":")[0] not in ("127.0.0.1", "localhost"):
 COOKIE = "__Host-ut" if SECURE else "dev_ut"
 MAX_UPLOAD = 80 * 1024 * 1024
 UPLOAD_PATH = "/api/v1/posts"
+AVATAR_PATH = "/api/avatar"
+MAX_AVATAR = 2 * 1024**2
 SMS_ACCOUNT = os.getenv("TWILIO_ACCOUNT_SID", "")
 SMS_SERVICE = os.getenv("TWILIO_VERIFY_SERVICE_SID", "")
 SMS_SECRET = os.getenv("TWILIO_AUTH_TOKEN", "")
@@ -136,7 +138,13 @@ def session(db, res, u):
         (u["id"], u["id"]),
     )
     res.set_cookie(
-        COOKIE, token, max_age=2592000, secure=SECURE, httponly=True, samesite="lax", path="/"
+        COOKIE,
+        token,
+        max_age=2592000,
+        secure=SECURE,
+        httponly=True,
+        samesite="lax",
+        path="/",
     )
 
 
@@ -146,7 +154,9 @@ def twilio(path, params):
     url = f"https://verify.twilio.com/v2/Services/{SMS_SERVICE}/{path}"
     auth = base64.b64encode(f"{SMS_ACCOUNT}:{SMS_SECRET}".encode()).decode()
     request = urllib.request.Request(
-        url, urllib.parse.urlencode(params).encode(), headers={"Authorization": "Basic " + auth}
+        url,
+        urllib.parse.urlencode(params).encode(),
+        headers={"Authorization": "Basic " + auth},
     )
     try:
         with urllib.request.urlopen(request, timeout=10) as r:
@@ -220,7 +230,7 @@ class Guard:
             return await self.app(scope, receive, send)
         headers = Headers(scope=scope)
         path = scope["path"]
-        is_upload = path == UPLOAD_PATH and scope["method"] == "POST"
+        is_upload = path in (UPLOAD_PATH, AVATAR_PATH) and scope["method"] == "POST"
 
         async def reject(status, detail):
             await JSONResponse({"detail": detail}, status)(scope, receive, send)
@@ -235,7 +245,9 @@ class Guard:
                 or headers.get("sec-fetch-site") == "cross-site"
             ):
                 return await reject(403, "Сторонний запрос")
-            bearer = is_upload and headers.get("authorization", "").startswith("Bearer ut_")
+            bearer = path == UPLOAD_PATH and headers.get("authorization", "").startswith(
+                "Bearer ut_"
+            )
             if not bearer and headers.get("x-unitok") != "1":
                 return await reject(403, "Открывайте форму в Unitok")
             if is_upload:
@@ -246,7 +258,13 @@ class Guard:
                 db = connect()
                 try:
                     req = Request(scope)
-                    u, agent = publisher(db, req)
+                    if path == AVATAR_PATH:
+                        if headers.get("authorization"):
+                            return await reject(403, "Требуется личный вход")
+                        u = user(db, req)
+                        throttle(db, "avatar:" + str(u["id"]), 8, 3600)
+                    else:
+                        u, _ = publisher(db, req)
                     throttle(db, "send:" + str(u["id"]), 18, 3600)
                     throttle(db, "media:" + ip(req), 40, 3600)
                 except HTTPException as e:
@@ -255,7 +273,7 @@ class Guard:
                     db.close()
             elif headers.get("content-type", "").split(";")[0] != "application/json":
                 return await reject(415, "Требуется JSON")
-        limit = MAX_UPLOAD + 65536 if is_upload else 16384
+        limit = (MAX_AVATAR if path == AVATAR_PATH else MAX_UPLOAD) + 65536 if is_upload else 16384
         size = headers.get("content-length", "0")
         if not size.isdigit() or len(size) > 12 or int(size) > limit:
             return await reject(413, "Файл или запрос слишком большой")
@@ -276,7 +294,10 @@ class Guard:
                     (b"x-frame-options", b"DENY"),
                     (b"referrer-policy", b"no-referrer"),
                     (b"cross-origin-resource-policy", b"same-origin"),
-                    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+                    (
+                        b"permissions-policy",
+                        b"camera=(), microphone=(), geolocation=()",
+                    ),
                     (
                         b"content-security-policy",
                         b"default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",

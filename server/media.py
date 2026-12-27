@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -12,7 +13,16 @@ from fastapi.responses import FileResponse
 
 from .auth import DB
 from .db import DATA, MEDIA, ORIGIN, now, one, scalar, tx
-from .security import MAX_UPLOAD, UPLOAD_PATH, clean, fail, publisher, user
+from .security import (
+    AVATAR_PATH,
+    MAX_AVATAR,
+    MAX_UPLOAD,
+    UPLOAD_PATH,
+    clean,
+    fail,
+    publisher,
+    user,
+)
 
 api = APIRouter()
 JOBS = Path(os.environ.get("UNITOK_JOBS", DATA / "queue")).resolve()
@@ -37,7 +47,7 @@ def transfer(src, dst, max_size):
             out.write(chunk)
 
 
-def process(file):
+def process(file, avatar=False):
     JOBS.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not (JOBS / "health").exists():
         fail(503, "Обработчик ещё запускается")
@@ -55,9 +65,11 @@ def process(file):
             count = 0
             while chunk := file.read(512 * 1024):
                 count += len(chunk)
-                if count > MAX_UPLOAD:
+                if count > (MAX_AVATAR if avatar else MAX_UPLOAD):
                     fail(413, "Максимум 80 МБ")
                 out.write(chunk)
+        if avatar:
+            (d / "avatar").touch()
         (d / "ready").touch()
         until = time.monotonic() + 248
         while not (d / "done").exists():
@@ -67,8 +79,21 @@ def process(file):
         with checked(d / "done", 1024) as f:
             meta = json.load(f)
         kind = meta.get("kind")
+        if avatar:
+            if kind != "avatar":
+                fail(422, "Не удалось прочитать фото. Выберите другое изображение.")
+            picture = tag + ".jpg"
+            try:
+                transfer(d / "avatar.jpg", MEDIA / picture, MAX_AVATAR)
+            except BaseException:
+                (MEDIA / picture).unlink(missing_ok=True)
+                raise
+            return picture
         if kind not in ("video", "photo"):
-            fail(422, "Проверьте файл. Фото до 40 Мп или видео до 2 минут в MP4, MOV, WebM.")
+            fail(
+                422,
+                "Проверьте файл. Фото до 40 Мп или видео до 2 минут в MP4, MOV, WebM.",
+            )
         duration = float(meta["duration"])
         if not math.isfinite(duration) or not 0 <= duration <= 120.2:
             fail(422, "Проверьте длительность")
@@ -158,7 +183,11 @@ def blocked(db, a, b):
 
 
 def accessible(db, pid, u, public=False):
-    p = one(db, "SELECT p.*,u.disabled FROM posts p JOIN users u ON u.id=p.uid WHERE p.id=?", pid)
+    p = one(
+        db,
+        "SELECT p.*,u.disabled FROM posts p JOIN users u ON u.id=p.uid WHERE p.id=?",
+        pid,
+    )
     if not p:
         fail(404, "Публикация не найдена")
     admin = bool(u and u["owner"])
@@ -182,3 +211,68 @@ def media(pid: int, what: str, req: Request, db=DB):
     return FileResponse(
         path, media_type="video/mp4" if path.suffix == ".mp4" else "image/jpeg", **args
     )
+
+
+@api.post(AVATAR_PATH)
+def upload_avatar(req: Request, file: UploadFile = File(...), db=DB):
+    uid = user(db, req)["id"]
+    if file.size and file.size > MAX_AVATAR:
+        fail(413, "Фото слишком большое")
+    picture = process(file.file, avatar=True)
+    obsolete = []
+    try:
+        with tx(db):
+            u = user(db, req)
+            if u["id"] != uid:
+                fail(403, "Войдите заново")
+            obsolete.append(scalar(db, "SELECT picture FROM avatars WHERE uid=?", uid))
+            db.execute("DELETE FROM avatars WHERE uid=?", (uid,))
+            if u["owner"]:
+                obsolete.append(u["picture"])
+                db.execute("UPDATE users SET picture=? WHERE id=?", (picture, uid))
+            else:
+                db.execute(
+                    "INSERT INTO avatars(uid,picture,created) VALUES(?,?,?)",
+                    (uid, picture, now()),
+                )
+    except BaseException:
+        (MEDIA / picture).unlink(missing_ok=True)
+        raise
+    for old in filter(None, obsolete):
+        (MEDIA / old).unlink(missing_ok=True)
+    return {"status": "public" if u["owner"] else "pending"}
+
+
+@api.post(AVATAR_PATH + "/remove")
+def remove_avatar(req: Request, db=DB):
+    with tx(db):
+        u = user(db, req)
+        uid = u["id"]
+        pending = scalar(db, "SELECT picture FROM avatars WHERE uid=?", uid)
+        db.execute("DELETE FROM avatars WHERE uid=?", (uid,))
+        db.execute("UPDATE users SET picture=NULL WHERE id=?", (uid,))
+    for old in filter(None, [pending, u["picture"]]):
+        (MEDIA / old).unlink(missing_ok=True)
+    return {"ok": True}
+
+
+@api.get(AVATAR_PATH + "/{picture}")
+def avatar_image(picture: str, req: Request, db=DB):
+    if not re.fullmatch(r"[a-f0-9]{32}\.jpg", picture):
+        fail(404, "Фото не найдено")
+    u = user(db, req, False)
+    admin = u and u["owner"]
+    uid = u["id"] if u else 0
+    author = scalar(db, "SELECT id FROM users WHERE picture=? AND disabled=0", picture)
+    if not author and u:
+        author = scalar(
+            db,
+            """SELECT a.uid FROM avatars a JOIN users u ON a.uid=u.id
+            WHERE a.picture=? AND u.disabled=0 AND (a.uid=? OR ?)""",
+            picture,
+            uid,
+            int(bool(admin)),
+        )
+    if not author or (not admin and blocked(db, uid, author)) or not (MEDIA / picture).is_file():
+        fail(404, "Фото недоступно")
+    return FileResponse(MEDIA / picture, media_type="image/jpeg")

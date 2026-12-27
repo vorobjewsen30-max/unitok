@@ -26,7 +26,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Unitok",
-    version="1.0.0",
+    version="1.1.0",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -54,6 +54,7 @@ def health(db=DB):
             "origin": ORIGIN,
             "status": "ready" if ready else "media_offline",
         },
+        headers={"X-Unitok-UI": "2"},
         status_code=200 if ready else 503,
     )
 

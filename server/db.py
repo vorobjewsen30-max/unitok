@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS users(
  id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL,
  name TEXT NOT NULL, bio TEXT DEFAULT '', avatar INTEGER DEFAULT 0, owner INTEGER DEFAULT 0,
  phone TEXT, recovery TEXT, disabled INTEGER DEFAULT 0, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS avatars(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ picture TEXT UNIQUE NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS profiles(uid INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,name TEXT,bio TEXT,created INTEGER);
 CREATE TABLE IF NOT EXISTS sessions(
  hash TEXT PRIMARY KEY, uid INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
@@ -75,7 +78,10 @@ def digest(value):
 
 def connect():
     db = sqlite3.connect(
-        DATA / "unitok.sqlite", timeout=10, isolation_level=None, check_same_thread=False
+        DATA / "unitok.sqlite",
+        timeout=10,
+        isolation_level=None,
+        check_same_thread=False,
     )
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
@@ -115,6 +121,11 @@ def init():
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
     with tx(db):
+        if not any(r["name"] == "picture" for r in db.execute("PRAGMA table_info(users)")):
+            db.execute("ALTER TABLE users ADD COLUMN picture TEXT")
+        db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS user_picture ON users(picture) WHERE picture IS NOT NULL"
+        )
         if not scalar(db, "SELECT v FROM meta WHERE k='site'"):
             db.execute("INSERT INTO meta VALUES('site',?)", (secrets.token_hex(16),))
         if not scalar(db, "SELECT v FROM meta WHERE k='seed'"):
@@ -132,7 +143,12 @@ def init():
                             "Low Tide",
                             9.9,
                         ),
-                        ("neon", "Два ракурса ночного Токио. #Япония #город", "Night Line", 12),
+                        (
+                            "neon",
+                            "Два ракурса ночного Токио. #Япония #город",
+                            "Night Line",
+                            12,
+                        ),
                         ("dog", "Когда услышала слово «гулять». #такса #собаки", "", 0),
                         (
                             "dawn",

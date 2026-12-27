@@ -32,6 +32,8 @@ public final class MainActivity extends Activity {
     private TextView title, info, retry;
     private ValueCallback<Uri[]> picker;
     private int generation;
+    private Updates updates;
+    private volatile boolean legacyUI;
     private boolean failed;
     private int dp(int px){ return Math.round(px*getResources().getDisplayMetrics().density); }
     private TextView label(String text,int sp,int color){
@@ -49,6 +51,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        updates = new Updates(this);
         root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         if (Build.VERSION.SDK_INT >= 35) {
@@ -87,7 +90,10 @@ public final class MainActivity extends Activity {
         s.setGeolocationEnabled(false);
         s.setSafeBrowsingEnabled(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        s.setUserAgentString(s.getUserAgentString()+" UnitokAndroid/1.0");
+        try {
+            String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            s.setUserAgentString(s.getUserAgentString()+" UnitokAndroid/"+version);
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) { throw new IllegalStateException(e); }
         CookieManager.getInstance().setAcceptThirdPartyCookies(web,false);
         web.setBackgroundColor(BG);
         web.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -95,6 +101,11 @@ public final class MainActivity extends Activity {
             @Override public boolean shouldOverrideUrlLoading(WebView w,WebResourceRequest r){
                 Uri uri=r.getUrl();
                 if (internal(uri))return false;
+                if (r.isForMainFrame() && r.hasGesture() && "unitok-action://update".equals(uri.toString())
+                    && internal(Uri.parse(w.getUrl()))) {
+                    updates.check(true);
+                    return true;
+                }
                 if (r.isForMainFrame() && r.hasGesture() && "unitok-action".equals(uri.getScheme())
                     && "share".equals(uri.getHost()) && uri.getPath()!=null
                     && uri.getPath().matches("/[1-9][0-9]{0,17}")){
@@ -106,6 +117,17 @@ public final class MainActivity extends Activity {
             }
             @Override public WebResourceResponse shouldInterceptRequest(WebView w,WebResourceRequest r) {
                 Uri u=r.getUrl();
+                // Only 1.0 servers lack the new audio defaults. Use the signed UI until they upgrade.
+                if (legacyUI && internal(u) && "GET".equals(r.getMethod()) && u.getQuery()==null &&
+                    ("/static/app.js".equals(u.getPath()) || "/static/icons.js".equals(u.getPath())
+                    || "/static/app.css".equals(u.getPath()))) {
+                    String name = u.getLastPathSegment();
+                    try {
+                        return new WebResourceResponse(name.endsWith(".js") ? "application/javascript" : "text/css",
+                            "UTF-8", 200, "OK", java.util.Collections.singletonMap("Cache-Control", "no-store"),
+                            getAssets().open(name));
+                    } catch (java.io.IOException ignored) {}
+                }
                 if (internal(u) || "blob".equals(u.getScheme()) || "data".equals(u.getScheme()))return null;
                 return new WebResourceResponse("text/plain","utf-8",403,"Blocked",null,null);
             }
@@ -128,8 +150,10 @@ public final class MainActivity extends Activity {
                 if(picker!=null)picker.onReceiveValue(null);
                 picker=cb;
                 Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                i.setType("*/*");i.addCategory(Intent.CATEGORY_OPENABLE);
-                i.putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"video/*","image/*"});
+                boolean photos=params.getAcceptTypes().length>0;
+                for (String type:params.getAcceptTypes()) if (!type.trim().startsWith("image/")) photos=false;
+                i.setType(photos ? "image/*" : "*/*");i.addCategory(Intent.CATEGORY_OPENABLE);
+                if(!photos)i.putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"video/*","image/*"});
                 i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,false);
                 try{startActivityForResult(i,PICK);}catch(Exception e){
                     picker.onReceiveValue(null);picker=null;notice("Нет приложения для выбора файлов");
@@ -174,7 +198,11 @@ public final class MainActivity extends Activity {
                        !"unitok".equals(obj.optString("app"))||!"ready".equals(obj.optString("status")))
                         throw new java.io.IOException();
                 }
-                runOnUiThread(()->{if(generation==request && !isDestroyed())web.loadUrl(BASE+"/");});
+                boolean legacy = c.getHeaderField("X-Unitok-UI") == null;
+                runOnUiThread(()->{if(generation==request && !isDestroyed()){
+                    legacyUI=legacy;
+                    web.loadUrl(BASE+"/");
+                }});
             }catch(Exception e){
                 runOnUiThread(()->{if(generation==request && !isDestroyed())fail("Не удалось подтвердить подключение к Unitok. Проверьте сеть.");});
             }finally{if(c!=null)c.disconnect();}
@@ -186,6 +214,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(request==Updates.SETTINGS){updates.returnedFromSettings();return;}
         if(request==PICK && picker!=null){
             Uri chosen=result==RESULT_OK&&data!=null?data.getData():null;
             Uri[] uris=null;
@@ -205,9 +234,10 @@ public final class MainActivity extends Activity {
             }
         });
     }
-    @Override public void onPause(){web.onPause();CookieManager.getInstance().flush();super.onPause();}
-    @Override public void onResume(){super.onResume();web.onResume();}
+    @Override public void onPause(){updates.pause();web.onPause();CookieManager.getInstance().flush();super.onPause();}
+    @Override public void onResume(){super.onResume();web.onResume();updates.resume();}
     @Override public void onDestroy(){
+        updates.close();
         generation++;
         if(picker!=null){picker.onReceiveValue(null);picker=null;}
         root.removeView(web);web.destroy();super.onDestroy();
